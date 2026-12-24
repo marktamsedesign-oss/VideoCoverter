@@ -35,9 +35,10 @@ export const getMatrix = (channels, sameBothSides) => {
 /**
  * @param input interleaved samples
  * @param gains {left, right}, 1 = unchanged
+ * @param protect round off peaks
  * @returns interleaved stereo
  */
-export const mixToStereo = (input, channels, sameBothSides, gains) => {
+export const mixToStereo = (input, channels, sameBothSides, gains, protect = true) => {
 	const matrix = getMatrix(channels, sameBothSides);
 	const frames = Math.floor(input.length / channels);
 	const out = new Float32Array(frames * 2);
@@ -49,8 +50,8 @@ export const mixToStereo = (input, channels, sameBothSides, gains) => {
 			l += s * matrix[c][0];
 			r += s * matrix[c][1];
 		}
-		out[f * 2] = softLimit(l * gains.left);
-		out[f * 2 + 1] = softLimit(r * gains.right);
+		out[f * 2] = protect ? softLimit(l * gains.left) : l * gains.left;
+		out[f * 2 + 1] = protect ? softLimit(r * gains.right) : r * gains.right;
 	}
 	return out;
 };

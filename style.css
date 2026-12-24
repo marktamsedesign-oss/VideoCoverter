@@ -1,11 +1,11 @@
 :root {
 	--bg: #f3f5f7; --card: #fff; --ink: #14202b; --quiet: #566472; --line: #d5dce3;
-	--accent: #0b6e69; --on-accent: #fff; --tint: #e3f1f0; --bad: #a4262c; --bad-bg: #fcecec; --note: #fdf4dc; --note-ink: #5c4300;
+	--accent: #0b6e69; --on-accent: #fff; --tint: #e3f1f0; --bad: #a4262c; --bad-bg: #fcecec; --note: #fdf4dc; --note-ink: #5c4300; --live: #b4470f;
 }
 @media (prefers-color-scheme: dark) {
 	:root {
 		--bg: #0f161c; --card: #19232c; --ink: #e8eef3; --quiet: #a2b0bd; --line: #33414e;
-		--accent: #5cc7c0; --on-accent: #06211f; --tint: #17383a; --bad: #ffb0b0; --bad-bg: #3c1d20; --note: #38301a; --note-ink: #f3dfa6;
+		--accent: #5cc7c0; --on-accent: #06211f; --tint: #17383a; --bad: #ffb0b0; --bad-bg: #3c1d20; --note: #38301a; --note-ink: #f3dfa6; --live: #ffa36b;
 	}
 }
 * { box-sizing: border-box; }
@@ -67,6 +67,22 @@ progress { width: 100%; height: 14px; margin-top: 14px; accent-color: var(--acce
 video { width: 100%; max-height: 60vh; border-radius: 12px; background: #000; margin: 14px 0 8px; display: block; }
 .buttons { display: grid; gap: 6px; }
 summary { font-weight: 650; cursor: pointer; }
+#editor { border-top: 1px solid var(--line); margin-top: 14px; padding-top: 6px; }
+#editor summary { padding: 10px 0; min-height: 44px; }
+#editor h3 { font-size: 1rem; margin: 20px 0 6px; }
+#editor canvas { width: 100%; display: block; touch-action: pan-y; cursor: crosshair; }
+#spectrum { height: 200px; }
+#map { height: 130px; }
+.findings { list-style: none; padding: 0 !important; margin: 0 !important; }
+.findings li { padding: 8px 0 8px 14px; border-left: 3px solid var(--line); margin: 0 0 6px; }
+.findings li.found { border-color: var(--live); }
+.findings b { display: block; }
+.key { display: flex; gap: 18px; font-size: .85rem; margin: 2px 0 0 30px; color: var(--quiet); }
+.key span::before { content: ""; display: inline-block; width: 16px; height: 3px; border-radius: 2px; background: var(--quiet); vertical-align: middle; margin-right: 6px; }
+.key .key-live::before { background: var(--accent); }
+.slider.tone { grid-template-columns: 6.4em 1fr 3.6em; }
+.slider.tone small { display: block; color: var(--quiet); font-size: .8rem; line-height: 1.2; }
+#listening { margin-top: 10px; }
 details ul { padding-left: 1.2em; margin: 10px 0 0; }
 details li { margin-top: 6px; font-size: .94rem; }
 #setup .primary { margin-bottom: 22px; }

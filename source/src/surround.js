@@ -8,6 +8,7 @@
 //  - sound with little or no width of its own (mono) gets a spread-out copy of itself as side
 
 import { getMatrix } from './audio.js';
+import { Limiter } from './limiter.js';
 
 const H = Math.SQRT1_2;
 /** Input channels by count: front left/right, and rear pairs as [left, right]. */
@@ -38,54 +39,6 @@ class Spreader {
 	}
 }
 
-/** Lowers both speakers together, a moment before a peak would crackle. Never lets one through. */
-class Limiter {
-	constructor(sampleRate, ceiling = 0.95) {
-		this.size = Math.max(2, Math.round(sampleRate * 0.003));
-		this.ceiling = ceiling;
-		this.release = 1 - Math.exp(-1 / (0.15 * sampleRate));
-		this.left = new Float32Array(this.size);
-		this.right = new Float32Array(this.size);
-		this.gains = new Float64Array(this.size).fill(1);
-		this.sum = this.size;
-		this.pos = 0;
-		this.gain = 1;
-		// Queue of the lowest wanted gains among the samples still waiting in the delay
-		this.queueGain = new Float64Array(this.size + 2);
-		this.queueTime = new Float64Array(this.size + 2);
-		this.head = 0;
-		this.count = 0;
-		this.time = 0;
-	}
-
-	/** Puts the sample from `size` samples ago into out[at], out[at + 1]. */
-	next(l, r, out, at) {
-		const peak = Math.max(Math.abs(l), Math.abs(r));
-		const wanted = peak > this.ceiling ? this.ceiling / peak : 1;
-		const { queueGain, queueTime } = this;
-		const length = queueGain.length;
-		while (this.count && queueGain[(this.head + this.count - 1) % length] >= wanted) this.count--;
-		const tail = (this.head + this.count++) % length;
-		queueGain[tail] = wanted;
-		queueTime[tail] = this.time;
-		if (queueTime[this.head] < this.time - this.size) {
-			this.head = (this.head + 1) % length;
-			this.count--;
-		}
-		this.time++;
-		this.gain = Math.min(queueGain[this.head], this.gain + (1 - this.gain) * this.release);
-		const p = this.pos;
-		this.sum += this.gain - this.gains[p];
-		this.gains[p] = this.gain;
-		const gain = Math.min(1, this.sum / this.size);
-		out[at] = this.left[p] * gain;
-		out[at + 1] = this.right[p] * gain;
-		this.left[p] = l;
-		this.right[p] = r;
-		if (++this.pos === this.size) this.pos = 0;
-	}
-}
-
 export class SurroundEffect {
 	/** strength: 0 (plain stereo) to 1 */
 	constructor({ sampleRate, channels, strength }) {
@@ -113,8 +66,15 @@ export class SurroundEffect {
 		this.x1 = this.x2 = this.y1 = this.y2 = 0;
 	}
 
-	/** Interleaved input to interleaved stereo. Keeps its state, so feed blocks in order. */
+	/** Interleaved input to interleaved stereo with volumes and peak protection. */
 	process(input, gains) {
+		const out = this.mix(input);
+		for (let i = 0; i < out.length; i += 2) this.limiter.next(out[i] * gains.left, out[i + 1] * gains.right, out, i);
+		return out;
+	}
+
+	/** Only the effect. Keeps its state, so feed blocks in order. */
+	mix(input) {
 		const { channels, matrix, front, rear, strength, eq } = this;
 		const frames = Math.floor(input.length / channels);
 		const out = new Float32Array(frames * 2);
@@ -156,7 +116,8 @@ export class SurroundEffect {
 			this.y1 = y;
 
 			const newSide = side + strength * (wider - this.lowSide + y);
-			this.limiter.next((mid + newSide) * gains.left, (mid - newSide) * gains.right, out, f * 2);
+			out[f * 2] = mid + newSide;
+			out[f * 2 + 1] = mid - newSide;
 		}
 		return out;
 	}

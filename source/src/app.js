@@ -1,7 +1,11 @@
-import { AudioSampleSink, BlobSource } from 'mediabunny';
+import { BlobSource } from 'mediabunny';
 import {
-	ConversionCanceledError, analyze, audioName, channelName, createConversion, createStereoMixer, plan, verify, videoName,
+	ConversionCanceledError, analyze, audioName, channelName, checkSound, createConversion, plan, verify, videoName,
 } from './convert.js';
+import { hasEdits } from './chain.js';
+import { BANDS } from './filters.js';
+import { cellAt, drawMap, drawSpectrum, hzText, liveCells, readCell, timeAt } from './graph.js';
+import { SAMPLE_LENGTH, SamplePlayer } from './player.js';
 import { listMkvTracks } from './mkv-tracks.js';
 import { cleanUp, openDestination } from './save.js';
 
@@ -48,6 +52,9 @@ const settings = () => ({
 	strength: $('strength').value / 100,
 	left: $('left').value / 100,
 	right: $('right').value / 100,
+	noise: $('noise').checked ? $('noise-amount').value / 100 : 0,
+	echo: $('echo').checked ? $('echo-amount').value / 100 : 0,
+	tone: BANDS.map((_, i) => Number($(`tone-${i}`).value)),
 	audioIndex: $('track').value === 'all' || !$('track').value ? 'all' : Number($('track').value),
 });
 
@@ -59,9 +66,16 @@ const refresh = async () => {
 	$('right-out').textContent = `${$('right').value}%`;
 	$('strength-out').textContent = `${$('strength').value}%`;
 	show('effect', s.sound === 'wide');
-	show('compare', s.sound === 'wide');
 	show('loud', s.left > 1 || s.right > 1);
-	show('balance', s.sound !== 'keep');
+	for (const id of ['balance', 'editor', 'listening']) show(id, s.sound !== 'keep');
+	for (const id of ['noise', 'echo']) {
+		show(`${id}-row`, $(id).checked);
+		$(`${id}-amount-out`).textContent = `${$(`${id}-amount`).value}%`;
+	}
+	show('slower', !!(s.noise || s.echo));
+	s.tone.forEach((dB, i) => { $(`tone-${i}-out`).textContent = dB ? `${dB > 0 ? '+' : '−'}${Math.abs(dB)} dB` : '0'; });
+	const count = !!s.noise + !!s.echo + s.tone.filter(Boolean).length;
+	$('edits').textContent = count ? `${count} ${count === 1 ? 'change' : 'changes'} on` : 'Noise, echo, tone and spectrum';
 	const run = ++planRun;
 	const p = await plan(info, s);
 	if (run !== planRun) return;
@@ -113,103 +127,144 @@ const refresh = async () => {
 	$('listen').disabled = !listenTrack()?.canDecode;
 };
 
-// ---------- Listening to the balance ----------
+// ---------- Listening ----------
 
 let player = null;
-const listenTrack = () => {
-	const { audioIndex } = settings();
-	return info?.audio[audioIndex === 'all' ? 0 : audioIndex];
-};
+let sampleFrom = 0;
+const listenIndex = () => { const { audioIndex } = settings(); return audioIndex === 'all' ? 0 : audioIndex; };
+const listenTrack = () => info?.audio[listenIndex()];
 const stopListening = () => {
 	player?.stop();
 	player = null;
 	$('listen').textContent = 'Listen to a sample';
+	redraw();
 };
 const listen = () => {
 	if (player) { stopListening(); return; }
 	say('listen-error', '');
-	const context = new AudioContext(); // Made inside the tap, or phones stay silent
-	const splitter = context.createChannelSplitter(2);
-	const merger = context.createChannelMerger(2);
-	const gains = [context.createGain(), context.createGain()];
-	gains.forEach((g, i) => { splitter.connect(g, i); g.connect(merger, 0, i); });
-	merger.connect(context.destination);
-	const from = info.duration * 0.2;
-	const length = 30;
-	let run = 0;
-	let nodes = [];
-	let startAt = null; // Clock time of position 0 of the video
-
-	const mine = {
-		stop: () => { run++; void context.close(); },
-		update: () => {
-			const s = settings();
-			gains[0].gain.value = s.left;
-			gains[1].gain.value = s.right;
-		},
-		/** Starts, or carries on from the same place with the new settings. */
-		play: async () => {
-			const me = ++run;
-			const s = settings();
-			const mix = createStereoMixer({ ...s, left: 1, right: 1 });
-			const resume = startAt === null ? from : Math.max(from, context.currentTime + 0.25 - startAt);
-			const old = nodes;
-			nodes = [];
-			let switched = false;
-			let end = 0;
-			try {
-				const sink = new AudioSampleSink(listenTrack().track);
-				// Half a second early, so the effect is already running where the sound carries on
-				for await (const sample of sink.samples(Math.max(0, resume - 0.5), from + length)) {
-					if (me !== run) { sample.close(); return; }
-					const mixed = mix(sample);
-					const { numberOfFrames, sampleRate, timestamp, duration } = sample;
-					sample.close();
-					if (timestamp < resume) continue;
-					const buffer = context.createBuffer(2, numberOfFrames, sampleRate);
-					for (const c of [0, 1]) {
-						const channel = buffer.getChannelData(c);
-						for (let i = 0; i < channel.length; i++) channel[i] = mixed[i * 2 + c];
-					}
-					startAt ??= context.currentTime + 0.15 - timestamp;
-					const at = startAt + timestamp;
-					if (!switched) {
-						switched = true;
-						for (const n of old) n.stop(Math.max(context.currentTime, at));
-					}
-					end = at + duration;
-					if (at < context.currentTime) continue; // Decoded too late to play in time
-					const node = context.createBufferSource();
-					node.buffer = buffer;
-					node.connect(splitter);
-					node.start(at);
-					nodes.push(node);
-				}
-				if (!switched) {
-					if (startAt === null) throw new Error('No sound at that point');
-					for (const n of old) n.stop();
-				}
-				setTimeout(() => { if (player === mine && me === run) stopListening(); }, Math.max(0, end - context.currentTime) * 1000 + 200);
-			} catch (e) {
-				if (me !== run) return;
-				console.error(e);
-				stopListening();
+	player = new SamplePlayer({
+		track: listenTrack().track,
+		from: sampleFrom,
+		getSettings: settings,
+		getAnalysis: () => listenTrack()?.analysis,
+		onEnd: (error) => {
+			if (error) {
+				console.error(error);
 				say('listen-error', "The sample couldn't be played. You can still convert.");
 			}
+			stopListening();
 		},
-	};
-	player = mine;
+	});
 	$('listen').textContent = 'Stop';
-	mine.update();
-	void mine.play();
+	requestAnimationFrame(redraw);
+};
+let changing = 0;
+/** Lets the sample carry on with the new settings, a moment after the last change. */
+const soundChanged = () => {
+	clearTimeout(changing);
+	if (settings().sound === 'keep') { if (player) stopListening(); return; }
+	changing = setTimeout(() => void player?.play(), 120);
+};
+
+// ---------- Editing the sound ----------
+
+$('tone').replaceChildren(...BANDS.map((band, i) => {
+	const row = document.createElement('label');
+	row.className = 'slider tone';
+	const name = document.createElement('span');
+	name.append(band.name, Object.assign(document.createElement('small'), { textContent: hzText(band.hz) }));
+	const input = Object.assign(document.createElement('input'), { type: 'range', id: `tone-${i}`, min: -12, max: 12, step: 1, value: 0 });
+	input.setAttribute('aria-label', `${band.name}, around ${hzText(band.hz)}, in dB`);
+	row.append(name, input, Object.assign(document.createElement('output'), { id: `tone-${i}-out`, textContent: '0' }));
+	return row;
+}));
+
+let touched = null; // Place on the graph that is being read
+let live = null;
+let levels = null;
+const redraw = () => {
+	const analysis = listenTrack()?.analysis;
+	if (!analysis || !$('editor').open) return;
+	live = null;
+	if (player) {
+		levels ??= new Float32Array(player.analyser.frequencyBinCount);
+		live = liveCells(player.analyser, levels);
+	}
+	drawSpectrum($('spectrum'), { average: analysis.average, live, hum: analysis.hum?.hz, pointer: touched });
+	drawMap($('map'), { columns: analysis.columns, duration: info.duration, from: sampleFrom, length: SAMPLE_LENGTH, now: player ? player.time : null });
+	if (touched !== null) {
+		const text = v => (v < -100 ? 'below −100 dB' : `${v.toFixed(0).replace('-', '−')} dB`);
+		$('reading').textContent = `${readCell(touched)}: whole video ${text(analysis.average[touched])}${live ? `, playing now ${text(live[touched])}` : ''}`;
+	}
+	if (player) requestAnimationFrame(redraw);
+};
+
+const findings = (a) => {
+	const list = [];
+	const add = (found, title, text) => list.push({ found, title, text });
+	const db = v => `${Math.round(Math.abs(v))} dB`;
+	if (a.hum) add(true, `Hum at ${a.hum.hz.toFixed(1)} Hz`, 'This usually comes from mains power. Remove noise cuts it.');
+	const below = a.loud - a.noiseLevel;
+	if (below < 25) add(true, 'Clear background noise', `A steady noise sits about ${db(below)} below the loud parts. Remove noise turns it down.`);
+	else if (below < 45) add(false, 'A little background noise', `It sits about ${db(below)} below the loud parts.`);
+	else add(false, 'Clean background', a.hum ? 'No other steady noise stands out.' : 'No steady noise stands out.');
+	if (a.fadeTime >= 0.5) add(true, 'Sounds fade slowly', `They take about ${a.fadeTime.toFixed(1)} s to die away. That can be room echo, or music. Try Reduce echo and listen.`);
+	else add(false, 'No strong echo found', 'Sounds stop quickly.');
+	if (a.highest < 9000) add(false, `Little sound above ${hzText(a.highest)}`, "The recording doesn't hold more treble, so the Treble slider changes little.");
+	if (a.peak > -0.3) add(false, 'Recorded very loud', 'The loudest parts reach the limit. The converter keeps your edits from crackling.');
+	$('findings').replaceChildren(...list.map(({ found, title, text }) => {
+		const li = document.createElement('li');
+		li.className = found ? 'found' : '';
+		li.append(Object.assign(document.createElement('b'), { textContent: title }), text);
+		return li;
+	}));
+};
+
+let checkRun = 0;
+const check = async () => {
+	if (!info || !$('editor').open || !listenTrack()?.canDecode) return;
+	const run = ++checkRun;
+	const mine = info;
+	const index = listenIndex();
+	const ready = !!info.audio[index].analysis;
+	say('check-error', '');
+	show('checking', !ready);
+	show('tools', ready);
+	$('checking-bar').value = 0;
+	try {
+		const a = await checkSound(info, index, {
+			onProgress: (p) => { if (run === checkRun) $('checking-bar').value = p * 100; },
+			isCancelled: () => info !== mine || run !== checkRun,
+		});
+		if (run !== checkRun || info !== mine) return;
+		if (!a) throw new Error('No sound to check');
+		findings(a);
+		show('checking', false);
+		show('tools');
+		redraw();
+	} catch (e) {
+		if (run !== checkRun || info !== mine) return;
+		console.error(e);
+		show('checking', false);
+		say('check-error', "The sound couldn't be checked, so it can't be edited here. You can still convert.");
+	}
+};
+const undoEdits = () => {
+	for (const id of ['noise', 'echo']) $(id).checked = false;
+	BANDS.forEach((_, i) => { $(`tone-${i}`).value = 0; });
 };
 
 // ---------- Choosing a file ----------
 
 const reset = () => {
 	stopListening();
+	checkRun++;
 	info?.input.dispose();
 	info = null;
+	touched = null;
+	$('reading').textContent = 'Touch the graph to read a frequency and its level in dB.';
+	$('editor').open = false;
+	undoEdits();
 	file = null;
 	if (result) {
 		URL.revokeObjectURL(result.url);
@@ -263,6 +318,7 @@ const open = async (chosen) => {
 	// H.265 plays on most newer TVs, so the quick way comes first there. The rest rarely plays from MP4.
 	const quickFirst = !video || video.codec === 'hevc' || !video.canDecode || (video.codec === 'avc' && !video.tenBit);
 	document.querySelector(`[name=picture][value=${quickFirst ? 'keep' : 'tv'}]`).checked = true;
+	sampleFrom = info.duration * 0.2;
 	await refresh();
 	show('pick', false);
 	show('setup');
@@ -286,7 +342,14 @@ const failureText = (e) => {
 };
 
 const execute = async (s, destination) => {
-	const conversion = await createConversion(info, s, destination.target, destination);
+	const conversion = await createConversion(info, s, destination.target, {
+		...destination,
+		onCheck: (p) => {
+			$('percent').textContent = 'Checking the sound first…';
+			$('bar').value = p * 100;
+		},
+		isCancelled: () => running?.cancelled,
+	});
 	if (running.cancelled) throw new ConversionCanceledError();
 	running.conversion = conversion;
 	const started = performance.now();
@@ -388,6 +451,8 @@ const finished = (mp4, destination, p, check, s) => {
 		sound ? `${channelName(sound.channels)} sound${s.sound === 'wide' ? ` with surround effect at ${Math.round(s.strength * 100)}%` : ''}` : 'no sound',
 		s.sound !== 'keep' && sound && (s.left !== 1 || s.right !== 1)
 			? `left ${Math.round(s.left * 100)}%, right ${Math.round(s.right * 100)}%` : '',
+		s.sound !== 'keep' && sound && hasEdits(s)
+			? [s.noise && 'noise removed', s.echo && 'echo reduced', s.tone.some(Boolean) && 'tone changed'].filter(Boolean).join(', ') : '',
 	].filter(Boolean).join(' · ');
 	const notes = [];
 	if (!check.ok) {
@@ -417,14 +482,21 @@ addEventListener('drop', (e) => { e.preventDefault(); void open(e.dataTransfer?.
 $('change').addEventListener('click', reset);
 $('again').addEventListener('click', reset);
 $('back').addEventListener('click', () => { show('failed', false); show(info ? 'setup' : 'pick'); });
-$('setup').addEventListener('input', () => { player?.update?.(); void refresh(); });
-$('setup').addEventListener('change', (e) => {
-	if (!player || !(e.target.name === 'sound' || e.target.id === 'strength' || e.target.id === 'track')) return;
-	if (settings().sound === 'keep') stopListening();
-	else void player.play();
+$('setup').addEventListener('input', () => { void refresh(); soundChanged(); });
+$('track').addEventListener('change', () => { stopListening(); void check(); });
+$('editor').addEventListener('toggle', () => { void check(); redraw(); });
+$('undo').addEventListener('click', () => { undoEdits(); void refresh(); soundChanged(); });
+const readGraph = (e) => { touched = cellAt($('spectrum'), e.clientX); if (!player) redraw(); };
+$('spectrum').addEventListener('pointerdown', readGraph);
+$('spectrum').addEventListener('pointermove', (e) => { if (e.pointerType === 'mouse' || e.buttons) readGraph(e); });
+$('map').addEventListener('click', (e) => {
+	sampleFrom = Math.max(0, Math.min(timeAt($('map'), e.clientX, info.duration), info.duration - Math.min(5, info.duration / 2)));
+	if (player) { stopListening(); listen(); }
+	redraw();
 });
+addEventListener('resize', () => redraw());
 $('setup').addEventListener('submit', (e) => { e.preventDefault(); void start(); });
-$('reset').addEventListener('click', () => { $('left').value = 100; $('right').value = 100; player?.update?.(); void refresh(); });
+$('reset').addEventListener('click', () => { $('left').value = 100; $('right').value = 100; void refresh(); soundChanged(); });
 $('listen').addEventListener('click', listen);
 $('cancel').addEventListener('click', () => {
 	if (!running) return;

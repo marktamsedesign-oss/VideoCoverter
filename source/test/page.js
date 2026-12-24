@@ -19,18 +19,26 @@ await import('../src/app.js');
 const played = [];
 const link = { connect() {} };
 class FakeAudio {
-	constructor() { this.t0 = performance.now(); this.destination = link; }
+	constructor() { this.t0 = performance.now(); this.destination = link; this.sampleRate = 48000; }
 	get currentTime() { return (performance.now() - this.t0) / 1000; }
-	createChannelSplitter() { return { ...link }; }
-	createChannelMerger() { return { ...link }; }
-	createGain() { return { ...link, gain: { value: 1 } }; }
+	createAnalyser() { return { ...link, context: this, fftSize: 8192, frequencyBinCount: 4096, getFloatFrequencyData: a => a.fill(-60) }; }
+	createGain() {
+		const node = { ...link, gain: { value: 1, setValueAtTime() {}, linearRampToValueAtTime: (v, at) => { if (v === 0) node.silentFrom = at; else node.heardFrom = at; } } };
+		return node;
+	}
 	createBuffer(n, length, rate) { const c = Array.from({ length: n }, () => new Float32Array(length)); return { length, duration: length / rate, getChannelData: i => c[i] }; }
 	createBufferSource() {
-		const node = { ...link, start: (at) => { node.at = at; node.until = at + node.buffer.duration; played.push(node); }, stop: (at) => { node.until = Math.min(node.until, at ?? this.currentTime); } };
+		const node = { start: (at, offset = 0) => { node.at = at; node.until = at + node.buffer.duration - offset; played.push(node); }, stop: (at) => { node.until = Math.min(node.until, at ?? 0); }, connect: (o) => { node.output = o; } };
 		return node;
 	}
 	async close() { this.closed = true; }
 }
+globalThis.requestAnimationFrame = f => setTimeout(f, 50);
+globalThis.getComputedStyle = window.getComputedStyle.bind(window);
+globalThis.devicePixelRatio = 1;
+const pen = new Proxy({}, { get: (t, k) => (k in t ? t[k] : k === 'createImageData' ? (w, h) => ({ data: new Uint8ClampedArray(w * h * 4) }) : () => {}), set: (t, k, v) => { t[k] = v; return true; } });
+window.HTMLCanvasElement.prototype.getContext = () => pen;
+window.HTMLCanvasElement.prototype.getBoundingClientRect = () => ({ left: 0, width: 360, height: 200 });
 globalThis.AudioContext = FakeAudio;
 
 const $ = id => window.document.getElementById(id);
@@ -75,28 +83,39 @@ await set(radio('sound', 'wide'), true);
 await set($('strength'), 80);
 check('effect strength shown', !$('effect').hidden && $('strength-out').textContent === '80%');
 $('listen').click();
-let last = -1;
-await wait(() => { const same = played.length > 20 && played.length === last; last = played.length; return same; }, 'sample playing');
+await wait(() => played.length > 20, 'sample playing');
 const difference = (list) => { let d = 0; let n = 0; for (const p of list) { const [l, r] = [p.buffer.getChannelData(0), p.buffer.getChannelData(1)]; for (let i = 0; i < l.length; i++) { d += (l[i] - r[i]) ** 2; n++; } } return Math.sqrt(d / n); };
-const wideCount = played.length;
+/** The left volume is at 50% here, so in plain stereo left is half of right. */
+const leftHalf = l => Math.max(...l.map(p => { const [a, b] = [p.buffer.getChannelData(0), p.buffer.getChannelData(1)]; return Math.max(...a.map((v, i) => Math.abs(v * 2 - b[i]))); }));
 await new Promise(r => setTimeout(r, 700));
-radio('sound', 'stereo').checked = true;
-radio('sound', 'stereo').dispatchEvent(new window.Event('change', { bubbles: true }));
-await new Promise(r => setTimeout(r, 700));
-const before = played.slice(0, wideCount).filter(p => p.until > p.at);
-const after = played.slice(wideCount);
-check('sample has the effect, then plain stereo after switching', difference(before) > 0.005 && difference(after) < 1e-6, `${difference(before).toFixed(4)} then ${difference(after).toFixed(4)}`);
-const heard = [...before, ...after].sort((x, y) => x.at - y.at);
-let gap = 0;
-for (let i = 1; i < heard.length; i++) gap = Math.max(gap, Math.abs(heard[i].at - heard[i - 1].until));
-check('switching leaves no gap or overlap', gap < 0.03, `${(gap * 1000).toFixed(1)} ms`);
+await set(radio('sound', 'stereo'), true);
+await new Promise(r => setTimeout(r, 900));
+const voices = [...new Set(played.map(p => p.output))];
+const [first, second] = voices.map(v => played.filter(p => p.output === v));
+check('one change makes one switch', voices.length === 2, `${voices.length} runs`);
+check('sample has the effect, then plain stereo', difference(first) > 0.005 && leftHalf(second) < 1e-6, `${difference(first).toFixed(4)} then ${leftHalf(second).toFixed(4)}`);
+const gaps = list => Math.max(...list.slice(1).map((p, i) => Math.abs(p.at - (list[i].at + list[i].buffer.duration))));
+check('no gaps inside', gaps(first) < 0.002 && gaps(second) < 0.002, `${(gaps(first) * 1000).toFixed(2)} and ${(gaps(second) * 1000).toFixed(2)} ms`);
+check('old fades out exactly while new fades in', Math.abs(voices[0].silentFrom - voices[1].heardFrom) < 1e-6 && second[0].at <= voices[1].heardFrom && Math.max(...first.map(p => p.until)) >= voices[0].silentFrom - 0.025, '');
 $('listen').click();
 check('sample stops', $('listen').textContent === 'Listen to a sample');
+
+check('no edits at first', $('edits').textContent.startsWith('Noise') && $('tools').hidden);
+$('editor').open = true;
+$('editor').dispatchEvent(new window.Event('toggle'));
+await wait(() => !$('tools').hidden || !$('check-error').hidden, 'sound check');
+check('sound check shows findings', !$('tools').hidden && list('findings').length >= 3, list('findings').join(' | '));
+$('spectrum').dispatchEvent(new window.MouseEvent('pointerdown', { clientX: 175 }));
+check('graph can be read', /Hz: whole video/.test($('reading').textContent), $('reading').textContent);
+$('noise').checked = true;
+await set($('tone-3'), 4);
+check('edits counted', $('edits').textContent === '2 changes on' && $('tone-3-out').textContent === '+4 dB' && !$('noise-row').hidden && !$('slower').hidden, $('edits').textContent);
 await set(radio('sound', 'wide'), true);
 $('convert').click();
 await wait(() => !$('done').hidden || !$('failed').hidden, 'convert wide');
-check('converts with the effect', $('done-facts').textContent.includes('surround effect at 80%'), $('done-facts').textContent);
+check('converts with the effect and edits', $('done-facts').textContent.includes('surround effect at 80%') && $('done-facts').textContent.includes('noise removed, tone changed'), $('done-facts').textContent);
 $('again').click();
+check('edits are gone for the next video', !$('noise').checked && $('tone-3').value === '0');
 await set(radio('sound', 'stereo'), true);
 
 await choose('h265_ac3_51.mkv');

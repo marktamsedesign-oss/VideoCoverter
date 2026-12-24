@@ -1,10 +1,10 @@
 // Conversion logic without any page code, so it also runs in the Node tests.
 import {
-	ALL_FORMATS, AudioSample, Conversion, ConversionCanceledError, Input, Mp4OutputFormat, Output, Quality,
+	ALL_FORMATS, AudioSample, AudioSampleSink, Conversion, ConversionCanceledError, Input, Mp4OutputFormat, Output, Quality,
 	canEncodeAudio, canEncodeVideo,
 } from 'mediabunny';
-import { mixToStereo } from './audio.js';
-import { SurroundEffect } from './surround.js';
+import { analyzeSound } from './analysis.js';
+import { SoundChain, hasEdits } from './chain.js';
 
 export const VIDEO_NAMES = {
 	avc: 'H.264', hevc: 'H.265', vp8: 'VP8', vp9: 'VP9', av1: 'AV1', prores: 'ProRes', mpeg4: 'MPEG-4', mpeg2: 'MPEG-2',
@@ -114,7 +114,8 @@ const tvSafeBitrate = ({ width, height }, sourceBitrate) => {
 /**
  * What will happen to the picture and to each chosen sound track.
  * settings: { picture: 'keep'|'tv', sound: 'stereo'|'wide'|'same'|'keep', strength: 0-1 (for 'wide'), left, right,
- *   audioIndex: number|'all' }
+ *   audioIndex: number|'all', noise: 0-1, echo: 0-1, tone: dB for each of BANDS }
+ * noise, echo and tone don't apply to 'keep'.
  */
 export const plan = async (info, settings) => {
 	const { video } = info;
@@ -139,39 +140,97 @@ export const plan = async (info, settings) => {
 			return { action: a.codec && mp4Audio.includes(a.codec) && !a.codec.startsWith('pcm') ? 'copy' : a.canDecode ? 'convert' : 'drop' };
 		}
 		const unchanged = settings.sound === 'stereo' && settings.left === 1 && settings.right === 1
-			&& a.codec === 'aac' && a.channels === 2;
+			&& a.codec === 'aac' && a.channels === 2 && !hasEdits(settings);
 		return { action: unchanged ? 'copy' : a.canDecode ? 'convert' : 'drop' };
 	});
 	return { picture, sound };
 };
 
+/** Sound of a block as interleaved numbers. */
+export const samplesOf = (sample) => {
+	const data = new Float32Array(sample.allocationSize({ planeIndex: 0, format: 'f32' }) / 4);
+	sample.copyTo(data, { planeIndex: 0, format: 'f32' });
+	return data;
+};
+
 /**
- * Turns blocks of sound into interleaved stereo. One per track, because the surround effect remembers what
- * came before. Reads the real channel count from each block.
+ * All sound changes as a processing step, one per track. The chain hands sound out a little later than it
+ * gets it, so the times are moved back by as much, and the end is pushed out with silence. `end` is the time
+ * of the track's end in the new file.
  */
-export const createStereoMixer = (settings) => {
-	let effect = null;
+const soundProcess = (settings, analysis, end) => {
+	let chain = null;
+	let skip = 0;
+	let done = false;
 	return (sample) => {
-		const { numberOfChannels: channels, sampleRate } = sample;
-		const data = new Float32Array(sample.allocationSize({ planeIndex: 0, format: 'f32' }) / 4);
-		sample.copyTo(data, { planeIndex: 0, format: 'f32' });
-		if (settings.sound !== 'wide') return mixToStereo(data, channels, settings.sound === 'same', settings);
-		if (effect?.channels !== channels || effect.sampleRate !== sampleRate) {
-			effect = new SurroundEffect({ channels, sampleRate, strength: settings.strength });
+		const { numberOfChannels: channels, sampleRate, timestamp, duration } = sample;
+		if (done) return null;
+		if (chain?.channels !== channels || chain.sampleRate !== sampleRate) {
+			chain = new SoundChain({ channels, sampleRate, settings, analysis });
+			skip = chain.latency;
 		}
-		return effect.process(data, settings);
+		const block = (data, time) => {
+			const cut = Math.min(skip, data.length / 2);
+			skip -= cut;
+			return cut * 2 === data.length ? [] : [new AudioSample({
+				data: cut ? data.slice(cut * 2) : data,
+				format: 'f32',
+				numberOfChannels: 2,
+				sampleRate,
+				timestamp: Math.max(0, time + (cut - chain.latency) / sampleRate),
+			})];
+		};
+		const out = block(chain.process(samplesOf(sample)), timestamp);
+		if (chain.latency && end - (timestamp + duration) < duration / 2) {
+			done = true;
+			out.push(...block(chain.process(new Float32Array(chain.latency * channels)), timestamp + duration));
+		}
+		return out;
 	};
 };
 
-const stereoProcess = (settings) => {
-	const mix = createStereoMixer(settings);
-	return sample => new AudioSample({
-		data: mix(sample),
-		format: 'f32',
-		numberOfChannels: 2,
-		sampleRate: sample.sampleRate,
-		timestamp: sample.timestamp,
-	});
+/** Reads decoded sound by time for the check. Short tracks are kept in memory whole. */
+const soundReader = (track, duration) => {
+	const sink = new AudioSampleSink(track);
+	const collect = async (from, to) => {
+		const pieces = [];
+		let length = 0;
+		let start = null;
+		let format = null;
+		for await (const sample of sink.samples(from, to)) {
+			format ??= { channels: sample.numberOfChannels, sampleRate: sample.sampleRate };
+			if (sample.numberOfChannels === format.channels && sample.sampleRate === format.sampleRate) {
+				start ??= sample.timestamp;
+				const data = samplesOf(sample);
+				pieces.push(data);
+				length += data.length;
+			}
+			sample.close();
+		}
+		if (!format) return null;
+		const data = new Float32Array(length);
+		let at = 0;
+		for (const p of pieces) { data.set(p, at); at += p.length; }
+		return { ...format, data, start };
+	};
+	const part = (sound, from, to) => {
+		if (!sound) return null;
+		const index = t => Math.max(0, Math.round((t - sound.start) * sound.sampleRate)) * sound.channels;
+		const data = sound.data.subarray(index(from), index(to));
+		return data.length ? { ...sound, data } : null;
+	};
+	let whole = null;
+	return async (from, to) => {
+		if (duration <= 60) return part(await (whole ??= collect(0, duration + 1)), from, to);
+		// A decoder needs a moment to get going, so start a little early
+		return part(await collect(Math.max(0, from - 0.08), to), from, to);
+	};
+};
+
+/** The sound check of a track, made once. */
+export const checkSound = async (info, index, options = {}) => {
+	const a = info.audio[index];
+	return a.analysis ??= await analyzeSound(soundReader(a.track, info.duration), info.duration, options);
 };
 
 /** Draws 10-bit/HDR frames on a normal 8-bit canvas, which H.264 for TVs needs. */
@@ -184,13 +243,24 @@ const eightBitProcess = ({ width, height }) => {
 	};
 };
 
-export const createConversion = async (info, settings, target, { fastStart }) => {
+export const createConversion = async (info, settings, target, { fastStart, onCheck, isCancelled }) => {
 	const { video } = info;
 	const { picture, sound } = await plan(info, settings);
 	const output = new Output({ format: new Mp4OutputFormat({ fastStart }), target });
 	const indexOf = track => info.audio.findIndex(a => a.track === track);
 	const sourceBitrate = video && picture?.action === 'convert'
 		? (await video.track.computePacketStats(300)).averageBitrate : null;
+	const changed = settings.sound === 'keep' ? [] : sound.flatMap((x, i) => (x.action === 'convert' ? [i] : []));
+	const ends = [];
+	if (changed.length) {
+		const used = [video?.track, ...info.audio.filter((_, i) => ['copy', 'convert'].includes(sound[i].action)).map(a => a.track)].filter(Boolean);
+		const start = Math.max(0, Math.min(...await Promise.all(used.map(t => t.getFirstTimestamp()))));
+		for (const i of changed) {
+			if (settings.noise || settings.echo) await checkSound(info, i, { onProgress: onCheck, isCancelled });
+			if (isCancelled?.()) throw new ConversionCanceledError();
+			ends[i] = await info.audio[i].track.computeDuration() - start;
+		}
+	}
 	const conversion = await Conversion.init({
 		input: info.input,
 		output,
@@ -221,7 +291,7 @@ export const createConversion = async (info, settings, target, { fastStart }) =>
 			const options = { codec: 'aac', forceTranscode: true, quality: new Quality({ bitrate: 192000 }) };
 			if (sampleRate > 48000) options.sampleRate = 48000;
 			if (settings.sound !== 'keep') {
-				options.process = stereoProcess(settings);
+				options.process = soundProcess(settings, info.audio[indexOf(track)].analysis, ends[indexOf(track)]);
 				options.processedNumberOfChannels = 2;
 			} else {
 				options.quality = new Quality({ bitrate: 96000 * Math.max(2, info.audio[indexOf(track)].channels) });
