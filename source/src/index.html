@@ -1,0 +1,119 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>MKV to MP4 for TV</title>
+<meta name="description" content="Turn an MKV video into an MP4 your TV can play. It runs on your own device, and nothing is uploaded.">
+<meta name="color-scheme" content="light dark">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self' blob:; style-src 'self'; img-src 'self' data:; media-src blob:; connect-src 'self' data: blob:; base-uri 'none'; form-action 'none'">
+<link rel="icon" href="icon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="style.css">
+<script type="module" src="app.js"></script>
+</head>
+<body>
+<main>
+	<header>
+		<h1>MKV to MP4 for TV</h1>
+		<p>Your video stays on this device. Nothing is uploaded.</p>
+	</header>
+
+	<section id="pick">
+		<label class="drop" id="drop">
+			<input type="file" id="file">
+			<svg viewBox="0 0 48 48" aria-hidden="true"><rect x="5" y="9" width="38" height="25" rx="3"/><path d="M17 40h14M24 34v6"/><path class="fill" d="M20.5 16.5v10l8-5z"/></svg>
+			<strong id="drop-title">Choose a video</strong>
+			<span id="drop-hint">MKV works best. MP4, MOV and WebM open too.</span>
+		</label>
+		<p class="error" id="pick-error" role="alert" hidden></p>
+		<noscript><p class="error">This page needs JavaScript turned on.</p></noscript>
+	</section>
+
+	<form id="setup" hidden>
+		<section class="card" aria-live="polite">
+			<div class="file-row">
+				<div>
+					<h2 id="file-name"></h2>
+					<p id="file-facts" class="quiet"></p>
+				</div>
+				<button type="button" class="link" id="change">Change</button>
+			</div>
+			<ul id="notices" class="notices"></ul>
+		</section>
+
+		<fieldset class="card" id="picture-card">
+			<legend>Picture</legend>
+			<p id="picture-ok" class="quiet" hidden>This picture format plays on almost every TV, so it's copied with no quality loss.</p>
+			<div id="picture-options">
+				<label class="option"><input type="radio" name="picture" value="keep" checked>
+					<span><b>Keep as is</b><small>Fast, with no quality loss. Try this one first.</small></span></label>
+				<label class="option"><input type="radio" name="picture" value="tv">
+					<span><b>TV safe (H.264)</b><small id="tv-hint">Much slower. Use it if your TV shows no picture.</small></span></label>
+			</div>
+		</fieldset>
+
+		<fieldset class="card" id="sound-card">
+			<legend>Sound</legend>
+			<label class="select" id="track-row" hidden>Sound track <select id="track"></select></label>
+			<label class="option"><input type="radio" name="sound" value="stereo" checked>
+				<span><b>Stereo</b><small>Mono plays in both speakers. Surround is mixed down to two.</small></span></label>
+			<label class="option"><input type="radio" name="sound" value="same">
+				<span><b>Same sound in both speakers</b><small>For videos where only one speaker has sound.</small></span></label>
+			<label class="option"><input type="radio" name="sound" value="keep">
+				<span><b>Keep original</b><small>No changes. Some TVs can't play Dolby or DTS sound.</small></span></label>
+
+			<div id="balance">
+				<div class="balance-head"><b>Speaker balance</b><button type="button" class="link" id="reset">Reset</button></div>
+				<label class="slider"><span>Left</span><input type="range" id="left" min="0" max="200" step="5" value="100"><output for="left" id="left-out">100%</output></label>
+				<label class="slider"><span>Right</span><input type="range" id="right" min="0" max="200" step="5" value="100"><output for="right" id="right-out">100%</output></label>
+				<p class="quiet" id="loud" hidden>Above 100%, loud scenes can sound rough. Listen first.</p>
+				<button type="button" class="secondary" id="listen">Listen to a sample</button>
+				<p class="error" id="listen-error" hidden></p>
+			</div>
+		</fieldset>
+
+		<p class="error" id="cannot" role="alert" hidden></p>
+		<button class="primary" id="convert">Convert to MP4</button>
+	</form>
+
+	<section class="card" id="working" hidden>
+		<h2 id="working-title">Converting</h2>
+		<progress id="bar" max="100" value="0" aria-label="Progress"></progress>
+		<p><b id="percent">0%</b> <span id="remaining" class="quiet"></span></p>
+		<p class="quiet">Keep this page open and the screen on until it finishes.</p>
+		<button type="button" class="secondary" id="cancel">Stop</button>
+	</section>
+
+	<section class="card" id="done" hidden>
+		<h2 id="done-title">Your MP4 is ready</h2>
+		<p id="done-facts"></p>
+		<ul id="done-notices" class="notices"></ul>
+		<video id="preview" controls playsinline preload="metadata"></video>
+		<p id="preview-note" class="quiet" hidden>This browser can't show this picture format, but your TV may.</p>
+		<div class="buttons">
+			<a class="primary" id="save" hidden>Save the MP4</a>
+			<button type="button" class="secondary" id="share" hidden>Share or save to Files</button>
+			<button type="button" class="secondary" id="again">Convert another video</button>
+		</div>
+	</section>
+
+	<section class="card" id="failed" hidden>
+		<h2>The conversion stopped</h2>
+		<p id="failed-text"></p>
+		<button type="button" class="secondary" id="back">Go back</button>
+	</section>
+
+	<details class="card">
+		<summary>What it can't do</summary>
+		<ul>
+			<li>Subtitles aren't copied. Most TVs read an SRT file with the same name beside the video.</li>
+			<li>Dolby TrueHD sound and old Xvid or DivX pictures can't be converted.</li>
+			<li>TV safe can take as long as the movie itself, or longer on a phone. HDR colors may look paler.</li>
+			<li>On a phone, you need free space for about twice the size of the video.</li>
+			<li>Copy-protected videos don't open.</li>
+		</ul>
+	</details>
+	<footer><a href="licenses.html">Open-source software used here</a></footer>
+</main>
+</body>
+</html>

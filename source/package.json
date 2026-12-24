@@ -1,0 +1,20 @@
+{
+  "name": "mkv-to-mp4-web",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "node build.js",
+    "test": "node test/run.js"
+  },
+  "dependencies": {
+    "@mediabunny/aac-encoder": "1.66.8",
+    "@mediabunny/ac3": "1.66.8",
+    "@mediabunny/dts": "1.66.8",
+    "mediabunny": "1.66.8"
+  },
+  "devDependencies": {
+    "@mediabunny/server": "1.66.8",
+    "esbuild": "0.28.2",
+    "jsdom": "^31.3.0"
+  }
+}
