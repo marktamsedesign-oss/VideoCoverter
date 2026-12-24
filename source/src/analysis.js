@@ -365,15 +365,15 @@ export class SoundCheck {
 			}
 			return copy;
 		});
-		const perChannel = rest.map(x => x.reduce((s, v) => s + v, 0) * 2 / (size * size / 2));
-		let noiseLevel = dB(Math.max(...perChannel));
+		const total = levels => levels.map(x => x.reduce((s, v) => s + v, 0) * 2 / (size * size / 2));
 		// Steady noise can't be louder than the quietest moments. If it seems so, it is part of the sound itself.
 		const quietest = (sorted[Math.floor(sorted.length * 0.03)] ?? -150) + 3;
-		if (noiseLevel > quietest) {
-			const less = 10 ** ((quietest - noiseLevel) / 10);
-			for (const levels of [...noise, ...rest]) for (let k = 0; k < bins; k++) levels[k] *= less;
-			noiseLevel = quietest;
+		for (const set of [noise, rest]) {
+			const over = dB(Math.max(...total(set))) - quietest;
+			if (over > 0) for (const levels of set) for (let k = 0; k < bins; k++) levels[k] *= 10 ** (-over / 10);
 		}
+		const perChannel = total(rest);
+		const noiseLevel = dB(Math.max(...perChannel));
 		/** Level of the loudest channel in each octave. */
 		const byOctave = levels => OCTAVES.map(([from, to]) => {
 			const [a, b] = [Math.max(1, Math.round(from * size / rate)), Math.round(to * size / rate)];
