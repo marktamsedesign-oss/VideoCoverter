@@ -85,10 +85,20 @@
 					<h3>What the check found</h3>
 					<ul id="findings" class="findings"></ul>
 
+					<h3>Not sure what a noise is?</h3>
+					<p class="quiet">Copy the report and paste it in your chat with Claude, with a few words on what you hear. It holds measurements and your settings, not the sound or the file's name.</p>
+					<button type="button" class="secondary" id="copy">Copy sound report</button>
+					<p id="copied" class="quiet" role="status"></p>
+					<details id="report-details">
+						<summary>See the report</summary>
+						<textarea id="report" readonly rows="12" aria-label="Sound report"></textarea>
+					</details>
+
 					<h3>Spectrum</h3>
 					<canvas id="spectrum" height="200" role="img" aria-label="Sound level at each frequency, from 20 Hz to 20 kHz"></canvas>
 					<p class="key"><span class="key-all">whole video</span><span class="key-live">playing now</span></p>
 					<p id="reading" class="quiet">Touch the graph to read a frequency and its level in dB.</p>
+					<button type="button" class="secondary" id="cut-here" hidden></button>
 
 					<h3>Whole video</h3>
 					<canvas id="map" height="130" role="img" aria-label="Loudness of each frequency over the whole video"></canvas>
@@ -102,6 +112,17 @@
 						<span><b>Reduce echo</b><small>Shortens the ringing of a room. It can't take echo out completely.</small></span></label>
 					<label class="slider wide" id="echo-row" hidden><span>Echo reduction strength</span><input type="range" id="echo-amount" min="10" max="100" step="5" value="60"><output for="echo-amount" id="echo-amount-out">60%</output></label>
 					<p class="quiet" id="slower" hidden>These make converting slower, and strong settings can dull music.</p>
+
+					<h3>Cut a frequency</h3>
+					<p class="quiet">For one certain noise, such as a whistle. Everything between the two numbers goes, voices too, so keep it narrow.</p>
+					<div class="cut-row">
+						<label>From <input type="number" id="cut-from" min="20" max="20000" step="1" inputmode="numeric"></label>
+						<label>to <input type="number" id="cut-to" min="20" max="20000" step="1" inputmode="numeric"></label>
+						<span>Hz</span>
+						<button type="button" class="secondary" id="cut-add">Cut</button>
+					</div>
+					<p class="error" id="cut-error" hidden></p>
+					<ul id="cuts" class="cuts"></ul>
 
 					<h3>Tone</h3>
 					<div id="tone"></div>

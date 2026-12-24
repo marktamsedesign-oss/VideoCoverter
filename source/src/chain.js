@@ -1,13 +1,13 @@
 // Everything that happens to the sound, in order:
-// noise and echo removal -> stereo mix or surround effect -> tone -> volumes -> peak protection.
+// noise and echo removal -> stereo mix or surround effect -> cut frequencies and tone -> volumes -> peak protection.
 import { mixToStereo } from './audio.js';
 import { Cleaner } from './clean.js';
-import { toneFilters } from './filters.js';
+import { cutFilters, toneFilters } from './filters.js';
 import { Limiter } from './limiter.js';
 import { SurroundEffect } from './surround.js';
 
 const FULL = { left: 1, right: 1 };
-export const hasEdits = s => !!(s.noise || s.echo || s.tone?.some(Boolean));
+export const hasEdits = s => !!(s.noise || s.echo || s.cuts?.length || s.tone?.some(Boolean));
 
 export class SoundChain {
 	constructor({ sampleRate, channels, settings, analysis }) {
@@ -22,7 +22,7 @@ export class SoundChain {
 			this.latency += this.cleaner.latency;
 		}
 		if (settings.sound === 'wide') this.effect = new SurroundEffect({ sampleRate, channels, strength: settings.strength });
-		this.tone = toneFilters(settings.tone, sampleRate, 2);
+		this.tone = [...cutFilters(settings.cuts, sampleRate, 2), ...toneFilters(settings.tone, sampleRate, 2)];
 		this.limiter = new Limiter(sampleRate);
 		this.latency += this.limiter.size;
 	}

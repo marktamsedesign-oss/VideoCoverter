@@ -4,8 +4,11 @@ import {
 } from './convert.js';
 import { hasEdits } from './chain.js';
 import { BANDS } from './filters.js';
-import { cellAt, drawMap, drawSpectrum, hzText, liveCells, readCell, timeAt } from './graph.js';
+import { cellHz } from './analysis.js';
+import { cutAround, diagnose, fixText, hzText } from './diagnose.js';
+import { cellAt, drawMap, drawSpectrum, liveCells, readCell, timeAt } from './graph.js';
 import { SAMPLE_LENGTH, SamplePlayer } from './player.js';
+import { soundReport } from './report.js';
 import { listMkvTracks } from './mkv-tracks.js';
 import { cleanUp, openDestination } from './save.js';
 
@@ -55,8 +58,11 @@ const settings = () => ({
 	noise: $('noise').checked ? $('noise-amount').value / 100 : 0,
 	echo: $('echo').checked ? $('echo-amount').value / 100 : 0,
 	tone: BANDS.map((_, i) => Number($(`tone-${i}`).value)),
+	cuts: cuts.slice(),
 	audioIndex: $('track').value === 'all' || !$('track').value ? 'all' : Number($('track').value),
 });
+
+let cuts = []; // Frequency ranges to take out, as { from, to } in Hz
 
 let planRun = 0;
 const refresh = async () => {
@@ -74,8 +80,8 @@ const refresh = async () => {
 	}
 	show('slower', !!(s.noise || s.echo));
 	s.tone.forEach((dB, i) => { $(`tone-${i}-out`).textContent = dB ? `${dB > 0 ? '+' : '−'}${Math.abs(dB)} dB` : '0'; });
-	const count = !!s.noise + !!s.echo + s.tone.filter(Boolean).length;
-	$('edits').textContent = count ? `${count} ${count === 1 ? 'change' : 'changes'} on` : 'Noise, echo, tone and spectrum';
+	const count = !!s.noise + !!s.echo + s.cuts.length + s.tone.filter(Boolean).length;
+	$('edits').textContent = count ? `${count} ${count === 1 ? 'change' : 'changes'} on` : 'Find and remove noise';
 	const run = ++planRun;
 	const p = await plan(info, s);
 	if (run !== planRun) return;
@@ -190,7 +196,7 @@ const redraw = () => {
 		levels ??= new Float32Array(player.analyser.frequencyBinCount);
 		live = liveCells(player.analyser, levels);
 	}
-	drawSpectrum($('spectrum'), { average: analysis.average, live, hum: analysis.hum?.hz, pointer: touched });
+	drawSpectrum($('spectrum'), { average: analysis.average, live, marks: marksOf(analysis), cuts, pointer: touched });
 	drawMap($('map'), { columns: analysis.columns, duration: info.duration, from: sampleFrom, length: SAMPLE_LENGTH, now: player ? player.time : null });
 	if (touched !== null) {
 		const text = v => (v < -100 ? 'below −100 dB' : `${v.toFixed(0).replace('-', '−')} dB`);
@@ -199,25 +205,117 @@ const redraw = () => {
 	if (player) requestAnimationFrame(redraw);
 };
 
+const marksOf = a => [
+	...a.hum ? [{ hz: a.hum.hz, text: 'hum' }] : [],
+	...diagnose(a).filter(d => d.id === 'tone').map(d => ({ hz: (d.fix.from + d.fix.to) / 2, text: d.title.split(' ')[0].toLowerCase() })),
+];
+
+// ---------- Cutting frequencies ----------
+
+const showCuts = () => {
+	$('cuts').replaceChildren(...cuts.map((c) => {
+		const li = document.createElement('li');
+		const button = Object.assign(document.createElement('button'), { type: 'button', className: 'link', textContent: 'Remove' });
+		button.setAttribute('aria-label', `Remove the cut from ${c.from} to ${c.to} Hz`);
+		button.addEventListener('click', () => { cuts = cuts.filter(x => x !== c); changed(); });
+		li.append(`${c.from} to ${c.to} Hz`, button);
+		return li;
+	}));
+};
+/** After a button changed a setting. */
+const changed = () => {
+	showCuts();
+	const a = listenTrack()?.analysis;
+	if (a) findings(a);
+	void refresh();
+	soundChanged();
+	if (!player) redraw();
+};
+const addCut = (from, to) => {
+	say('cut-error', '');
+	if (!(from >= 20 && to <= 20000 && to > from)) {
+		say('cut-error', 'Enter two numbers between 20 and 20000, the lower one first.');
+		return;
+	}
+	if (cuts.length >= 8) {
+		say('cut-error', 'That is the most cuts at once. Remove one first.');
+		return;
+	}
+	if (!cuts.some(c => c.from === from && c.to === to)) cuts.push({ from, to });
+	changed();
+};
+
+// ---------- What was found, and what helps ----------
+
+const isDone = (fix) => {
+	const s = settings();
+	switch (fix.type) {
+		case 'noise': return s.noise > 0;
+		case 'echo': return s.echo > 0;
+		case 'cut': return cuts.some(c => c.from <= fix.from && c.to >= fix.to);
+		case 'same': return s.sound === 'same';
+		case 'balance': return s.left === fix.left / 100 && s.right === fix.right / 100;
+		default: return true;
+	}
+};
+const apply = (fix) => {
+	if (fix.type === 'noise' || fix.type === 'echo') {
+		$(fix.type).checked = true;
+		$(`${fix.type}-amount`).value = fix.amount;
+	} else if (fix.type === 'cut') {
+		addCut(fix.from, fix.to);
+		return;
+	} else if (fix.type === 'same') {
+		document.querySelector('[name=sound][value=same]').checked = true;
+	} else {
+		$('left').value = fix.left;
+		$('right').value = fix.right;
+	}
+	changed();
+};
 const findings = (a) => {
-	const list = [];
-	const add = (found, title, text) => list.push({ found, title, text });
-	const db = v => `${Math.round(Math.abs(v))} dB`;
-	if (a.hum) add(true, `Hum at ${a.hum.hz.toFixed(1)} Hz`, 'This usually comes from mains power. Remove noise cuts it.');
-	const below = a.loud - a.noiseLevel;
-	if (below < 25) add(true, 'Clear background noise', `A steady noise sits about ${db(below)} below the loud parts. Remove noise turns it down.`);
-	else if (below < 45) add(false, 'A little background noise', `It sits about ${db(below)} below the loud parts.`);
-	else add(false, 'Clean background', a.hum ? 'No other steady noise stands out.' : 'No steady noise stands out.');
-	if (a.fadeTime >= 0.5) add(true, 'Sounds fade slowly', `They take about ${a.fadeTime.toFixed(1)} s to die away. That can be room echo, or music. Try Reduce echo and listen.`);
-	else add(false, 'No strong echo found', 'Sounds stop quickly.');
-	if (a.highest < 9000) add(false, `Little sound above ${hzText(a.highest)}`, "The recording doesn't hold more treble, so the Treble slider changes little.");
-	if (a.peak > -0.3) add(false, 'Recorded very loud', 'The loudest parts reach the limit. The converter keeps your edits from crackling.');
-	$('findings').replaceChildren(...list.map(({ found, title, text }) => {
+	$('findings').replaceChildren(...diagnose(a).map(({ found, title, text, fix }) => {
 		const li = document.createElement('li');
 		li.className = found ? 'found' : '';
 		li.append(Object.assign(document.createElement('b'), { textContent: title }), text);
+		if (fix) {
+			const done = isDone(fix);
+			const button = Object.assign(document.createElement('button'), {
+				type: 'button', className: 'secondary', disabled: done, textContent: `${done ? 'Done: ' : ''}${fixText(fix)}`,
+			});
+			button.addEventListener('click', () => apply(fix));
+			li.append(document.createElement('br'), button);
+		}
 		return li;
 	}));
+};
+
+const writeReport = () => {
+	const index = listenIndex();
+	const a = info.audio[index];
+	$('report').value = soundReport({
+		analysis: a.analysis,
+		source: `${soundName(a)}${info.audio.length > 1 ? `, track ${index + 1} of ${info.audio.length}` : ''}`,
+		duration: info.duration,
+		spot: player ? player.time : sampleFrom,
+		settings: settings(),
+	});
+	return $('report').value;
+};
+const copyReport = async () => {
+	const text = writeReport();
+	const tell = (good, words) => { $('copied').textContent = words; $('copied').className = good ? 'good' : 'quiet'; };
+	try {
+		await navigator.clipboard.writeText(text);
+		tell(true, 'Copied. Now paste it in your chat with Claude.');
+		return;
+	} catch { /* Blocked, so try the older way */ }
+	$('report-details').open = true;
+	$('report').focus();
+	$('report').setSelectionRange(0, text.length);
+	let done = false;
+	try { done = document.execCommand('copy'); } catch { /* No */ }
+	tell(done, done ? 'Copied. Now paste it in your chat with Claude.' : "This browser didn't allow copying. Hold a finger on the text below, choose Select All, then Copy.");
 };
 
 let checkRun = 0;
@@ -251,6 +349,8 @@ const check = async () => {
 };
 const undoEdits = () => {
 	for (const id of ['noise', 'echo']) $(id).checked = false;
+	cuts = [];
+	showCuts();
 	BANDS.forEach((_, i) => { $(`tone-${i}`).value = 0; });
 };
 
@@ -264,6 +364,10 @@ const reset = () => {
 	touched = null;
 	$('reading').textContent = 'Touch the graph to read a frequency and its level in dB.';
 	$('editor').open = false;
+	$('report').value = '';
+	$('copied').textContent = '';
+	show('cut-here', false);
+	say('cut-error', '');
 	undoEdits();
 	file = null;
 	if (result) {
@@ -452,7 +556,7 @@ const finished = (mp4, destination, p, check, s) => {
 		s.sound !== 'keep' && sound && (s.left !== 1 || s.right !== 1)
 			? `left ${Math.round(s.left * 100)}%, right ${Math.round(s.right * 100)}%` : '',
 		s.sound !== 'keep' && sound && hasEdits(s)
-			? [s.noise && 'noise removed', s.echo && 'echo reduced', s.tone.some(Boolean) && 'tone changed'].filter(Boolean).join(', ') : '',
+			? [s.noise && 'noise removed', s.echo && 'echo reduced', s.cuts.length && 'frequency cut', s.tone.some(Boolean) && 'tone changed'].filter(Boolean).join(', ') : '',
 	].filter(Boolean).join(' · ');
 	const notes = [];
 	if (!check.ok) {
@@ -482,11 +586,29 @@ addEventListener('drop', (e) => { e.preventDefault(); void open(e.dataTransfer?.
 $('change').addEventListener('click', reset);
 $('again').addEventListener('click', reset);
 $('back').addEventListener('click', () => { show('failed', false); show(info ? 'setup' : 'pick'); });
-$('setup').addEventListener('input', () => { void refresh(); soundChanged(); });
+$('setup').addEventListener('input', () => {
+	const a = listenTrack()?.analysis;
+	if (a && $('editor').open) findings(a);
+	void refresh();
+	soundChanged();
+});
 $('track').addEventListener('change', () => { stopListening(); void check(); });
 $('editor').addEventListener('toggle', () => { void check(); redraw(); });
-$('undo').addEventListener('click', () => { undoEdits(); void refresh(); soundChanged(); });
-const readGraph = (e) => { touched = cellAt($('spectrum'), e.clientX); if (!player) redraw(); };
+$('undo').addEventListener('click', () => { undoEdits(); changed(); });
+$('cut-add').addEventListener('click', () => addCut(Math.round($('cut-from').value), Math.round($('cut-to').value)));
+for (const id of ['cut-from', 'cut-to']) {
+	$(id).addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); $('cut-add').click(); } });
+	$(id).addEventListener('input', e => e.stopPropagation()); // Counts only once Cut is pressed
+}
+$('cut-here').addEventListener('click', () => { const c = cutAround(cellHz(touched)); addCut(Math.max(20, c.from), c.to); });
+$('copy').addEventListener('click', () => void copyReport());
+$('report-details').addEventListener('toggle', () => { if ($('report-details').open && listenTrack()?.analysis) writeReport(); });
+const readGraph = (e) => { touched = cellAt($('spectrum'), e.clientX);
+	const c = cutAround(cellHz(touched));
+	$('cut-here').textContent = `Cut ${Math.max(20, c.from)} to ${c.to} Hz`;
+	show('cut-here');
+	if (!player) redraw();
+};
 $('spectrum').addEventListener('pointerdown', readGraph);
 $('spectrum').addEventListener('pointermove', (e) => { if (e.pointerType === 'mouse' || e.buttons) readGraph(e); });
 $('map').addEventListener('click', (e) => {
@@ -496,7 +618,7 @@ $('map').addEventListener('click', (e) => {
 });
 addEventListener('resize', () => redraw());
 $('setup').addEventListener('submit', (e) => { e.preventDefault(); void start(); });
-$('reset').addEventListener('click', () => { $('left').value = 100; $('right').value = 100; void refresh(); soundChanged(); });
+$('reset').addEventListener('click', () => { $('left').value = 100; $('right').value = 100; changed(); });
 $('listen').addEventListener('click', listen);
 $('cancel').addEventListener('click', () => {
 	if (!running) return;

@@ -50,6 +50,64 @@ const shelf = (f, dB, rate, high) => {
 	];
 };
 
+const pass = (f, q, rate, high) => {
+	const w = angle(f, rate);
+	const cos = Math.cos(w);
+	const alpha = Math.sin(w) / (2 * q);
+	const b = high ? (1 + cos) / 2 : (1 - cos) / 2;
+	return [b, high ? -2 * b : 2 * b, b, 1 + alpha, -2 * cos, 1 - alpha];
+};
+export const LOWEST_CUT = 20;
+export const HIGHEST_CUT = 20000;
+/**
+ * Takes out everything between two frequencies (Butterworth band-stop, or a high- or low-pass when the range
+ * reaches the end of hearing). The edges themselves are down by 3 dB.
+ */
+export const cutDesigns = (from, to, rate) => {
+	const top = rate * 0.49;
+	if (from >= top) return [];
+	if (from <= LOWEST_CUT) return [0.5412, 1.3066].map(q => pass(Math.min(to, top), q, rate, true));
+	if (to >= Math.min(HIGHEST_CUT, top)) return [0.5412, 1.3066].map(q => pass(from, q, rate, false));
+	const a = Math.tan(Math.PI * from / rate);
+	const b = Math.tan(Math.PI * to / rate);
+	const middle2 = a * b;
+	const width = b - a;
+	const order = to / from < 1.06 ? 2 : 4;
+	const designs = [];
+	for (let k = 0; k < order / 2; k++) {
+		// Pole of the low-pass model, moved to both sides of the range: s^2 - (width / p) s + middle2 = 0
+		const t = Math.PI * (2 * k + 1) / (2 * order) + Math.PI / 2;
+		const hr = width * Math.cos(t) / 2;
+		const hi = -width * Math.sin(t) / 2;
+		const dr = hr * hr - hi * hi - middle2;
+		const di = 2 * hr * hi;
+		const m = Math.sqrt(Math.hypot(dr, di));
+		const angleOf = Math.atan2(di, dr) / 2;
+		for (const s of [1, -1]) {
+			const pr = hr + s * m * Math.cos(angleOf);
+			const pi = hi + s * m * Math.sin(angleOf);
+			const c1 = -2 * pr;
+			const c0 = pr * pr + pi * pi;
+			// Unchanged at 0 Hz in each part, and so in the whole
+			const gain = c0 / middle2;
+			designs.push([gain * (1 + middle2), gain * 2 * (middle2 - 1), gain * (1 + middle2), 1 + c1 + c0, 2 * (c0 - 1), 1 - c1 + c0]);
+		}
+	}
+	return designs;
+};
+export const cutFilters = (cuts, rate, channels) => (cuts ?? []).flatMap(c => cutDesigns(c.from, c.to, rate).map(d => new Biquad(d, channels)));
+
+/** Change in dB that a list of designs makes at one frequency. */
+export const responseAt = (designs, hz, rate) => {
+	const w = angle(hz, rate);
+	let total = 0;
+	for (const [b0, b1, b2, a0, a1, a2] of designs) {
+		const size = (x, y, z) => Math.hypot(x + y * Math.cos(w) + z * Math.cos(2 * w), y * Math.sin(w) + z * Math.sin(2 * w));
+		total += 20 * Math.log10((size(b0, b1, b2) + 1e-12) / size(a0, a1, a2));
+	}
+	return total;
+};
+
 /** The tone sliders, low to high. */
 export const BANDS = [
 	{ name: 'Deep bass', hz: 60, type: 'low' },

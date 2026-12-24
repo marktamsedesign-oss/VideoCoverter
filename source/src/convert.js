@@ -230,7 +230,11 @@ const soundReader = (track, duration) => {
 /** The sound check of a track, made once. */
 export const checkSound = async (info, index, options = {}) => {
 	const a = info.audio[index];
-	return a.analysis ??= await analyzeSound(soundReader(a.track, info.duration), info.duration, options);
+	if (!a.analysis) {
+		const result = await analyzeSound(soundReader(a.track, info.duration), info.duration, options);
+		if (result) a.analysis = result; // Null when stopped; another check may have finished meanwhile
+	}
+	return a.analysis ?? null;
 };
 
 /** Draws 10-bit/HDR frames on a normal 8-bit canvas, which H.264 for TVs needs. */

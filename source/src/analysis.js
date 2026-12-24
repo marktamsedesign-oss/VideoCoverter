@@ -8,10 +8,12 @@ const CELLS = 200; // Frequency steps on the graph, 20 Hz to 20 kHz
 const LOW = 20;
 const HIGH = 20000;
 const LEVELS = 96; // Steps of 1.5 dB, from -144 dB
-const HUM_SIZE = 16384;
 const HUM_TOP = 1000;
 /** From the lowest levels of a steady noise to its average, measured with noise. */
 const BIAS = 3.5;
+
+/** Octaves for the level table, as [from, to] in Hz. */
+export const OCTAVES = [[20, 45], [45, 90], [90, 180], [180, 355], [355, 710], [710, 1400], [1400, 2800], [2800, 5600], [5600, 11200], [11200, 20000]];
 
 export const cellHz = i => LOW * (HIGH / LOW) ** ((i + 0.5) / CELLS);
 export const hzCell = hz => Math.log(hz / LOW) / Math.log(HIGH / LOW) * CELLS;
@@ -73,17 +75,21 @@ export class SoundCheck {
 		this.window = rootHann(this.size);
 		this.counts = Array.from({ length: channels }, () => new Uint32Array(this.bins * LEVELS));
 		this.seen = new Uint32Array(channels);
-		this.humFft = new FFT(HUM_SIZE);
-		this.humWindow = hann(HUM_SIZE);
-		this.humBins = Math.ceil((HUM_TOP + 60) * HUM_SIZE / rate);
+		this.fineSize = 2 ** Math.round(Math.log2(rate * 0.34)); // Steps of about 3 Hz
+		this.fineFft = new FFT(this.fineSize);
+		this.fineWindow = hann(this.fineSize);
+		this.humBins = Math.ceil((HUM_TOP + 60) * this.fineSize / rate);
 		this.humFrames = [];
 		this.fades = [];
 		this.loudness = [];
 		this.peak = 0;
+		this.quiet = []; // Quietest tenth of a second of each stretch, with its time
+		this.clips = [];
+		this.sides = [0, 0, 0];
 	}
 
 	/** One stretch of sound without gaps, interleaved. */
-	add(data) {
+	add(data, time = 0) {
 		const { channels, rate } = this;
 		const frames = Math.floor(data.length / channels);
 		const mono = new Float32Array(frames);
@@ -95,13 +101,21 @@ export class SoundCheck {
 				if (v > this.peak) this.peak = v; else if (-v > this.peak) this.peak = -v;
 			}
 			mono[f] = s / Math.min(2, channels);
+			if (channels > 1) {
+				const l = data[f * channels];
+				const r = data[f * channels + 1];
+				this.sides[0] += l * l;
+				this.sides[1] += r * r;
+				this.sides[2] += l * r;
+			}
 		}
+		this.findClips(data, frames, time);
 		this.columns.push(this.spectrum.cells(mono));
 		// Complete silence, as between scenes, says nothing about the noise in the rest
 		if (!mono.some(v => Math.abs(v) > 2e-5)) return;
 		for (let c = 0; c < channels; c += 2) this.measureNoise(data, frames, c);
-		this.measureHum(mono);
-		this.measureFade(mono, rate);
+		this.measureTones(mono);
+		this.measureFade(mono, rate, time);
 	}
 
 	measureNoise(data, frames, c) {
@@ -132,20 +146,79 @@ export class SoundCheck {
 		}
 	}
 
-	measureHum(mono) {
-		const re = new Float64Array(HUM_SIZE);
-		const im = new Float64Array(HUM_SIZE);
-		for (let at = 0; at + HUM_SIZE <= mono.length; at += HUM_SIZE / 2) {
-			for (let i = 0; i < HUM_SIZE; i++) { re[i] = mono[at + i] * this.humWindow[i]; im[i] = 0; }
-			this.humFft.forward(re, im);
-			const p = new Float32Array(this.humBins);
-			for (let k = 0; k < p.length; k++) p[k] = dB((re[k] ** 2 + im[k] ** 2) * (4 / HUM_SIZE) ** 2);
+	/** Three samples or more in a row at the very limit: the recording was too loud for its format. */
+	findClips(data, frames, time) {
+		const { channels, rate } = this;
+		for (let c = 0; c < channels; c++) {
+			let row = 0;
+			for (let f = 0; f < frames; f++) {
+				if (Math.abs(data[f * channels + c]) < 0.999) { row = 0; continue; }
+				if (++row === 3) this.clips.push(time + f / rate);
+			}
+		}
+	}
+
+	measureTones(mono) {
+		const { fineSize: size, fineFft, fineWindow } = this;
+		const re = new Float64Array(size);
+		const im = new Float64Array(size);
+		for (let at = 0; at + size <= mono.length; at += size / 2) {
+			for (let i = 0; i < size; i++) { re[i] = mono[at + i] * fineWindow[i]; im[i] = 0; }
+			fineFft.forward(re, im);
+			const p = new Float32Array(size / 2);
+			for (let k = 0; k < p.length; k++) p[k] = dB((re[k] ** 2 + im[k] ** 2) * (4 / size) ** 2);
 			this.humFrames.push(p);
 		}
 	}
 
+	/**
+	 * Narrow tones that stay at one frequency, such as a whine or whistle: how loud, how far above the sound
+	 * around them, and in how much of the video.
+	 */
+	findTones(hum) {
+		const { humFrames: frames, fineSize, rate } = this;
+		if (frames.length < 6) return [];
+		const step = rate / fineSize;
+		const bins = fineSize / 2;
+		const seen = new Uint16Array(bins);
+		const from = Math.ceil(35 / step);
+		const height = (p, k) => {
+			let s = 0;
+			for (let d = 5; d <= 12; d++) s += (p[k - d] ?? p[k + d]) + (p[k + d] ?? p[k - d]);
+			return p[k] - s / 16;
+		};
+		for (const p of frames) {
+			for (let k = from; k < bins - 1; k++) {
+				if (p[k] > -95 && p[k] >= p[k - 1] && p[k] > p[k + 1] && height(p, k) > 10) seen[k]++;
+			}
+		}
+		const share = k => (seen[k - 1] + seen[k] + seen[k + 1]) / frames.length;
+		const tones = [];
+		for (let k = from; k < bins - 1; k++) {
+			if (share(k) < 0.4 || share(k) < share(k - 1) || share(k) <= share(k + 1)) continue;
+			const levels = [];
+			const heights = [];
+			const places = [];
+			for (const p of frames) {
+				let best = k - 1;
+				for (const j of [k, k + 1]) if (p[j] > p[best]) best = j;
+				const h = height(p, best);
+				if (h <= 10) continue;
+				levels.push(p[best]);
+				heights.push(h);
+				const [a, b, c] = [p[best - 1], p[best], p[best + 1]];
+				places.push(best + (a - c) / (2 * (a - 2 * b + c) || 1));
+			}
+			const hz = middle(places) * step;
+			const order = hum ? Math.round(hz / hum.hz) : 0;
+			const fromHum = !!order && order <= 20 && Math.abs(hz - order * hum.hz) < Math.max(1.5 + order * 0.2, hz < 400 ? 6 : 0);
+			tones.push({ hz, level: middle(levels), height: middle(heights), share: Math.min(1, share(k)), fromHum });
+		}
+		return tones.sort((x, y) => y.share * y.height - x.share * x.height).slice(0, 12);
+	}
+
 	/** How fast sound dies away after each stop, in a few frequency ranges. */
-	measureFade(mono, rate) {
+	measureFade(mono, rate, time) {
 		const hop = Math.round(rate * 0.01);
 		for (const [low, high] of [[400, 1000], [1000, 2500], [2500, 5000]]) {
 			if (high > rate * 0.45) continue;
@@ -177,11 +250,18 @@ export class SoundCheck {
 			}
 		}
 		let e = 0;
+		let lowest = Infinity;
 		const step = Math.round(rate * 0.1);
 		for (let i = 0; i < mono.length; i++) {
 			e += mono[i] ** 2;
-			if ((i + 1) % step === 0) { this.loudness.push(dB(e / step)); e = 0; }
+			if ((i + 1) % step === 0) {
+				const level = dB(e / step);
+				this.loudness.push(level);
+				if (level < lowest) lowest = level;
+				e = 0;
+			}
 		}
+		if (lowest < Infinity) this.quiet.push({ time, level: lowest });
 	}
 
 	findHum() {
@@ -192,7 +272,7 @@ export class SoundCheck {
 			const a = Float64Array.from(humFrames, f => f[k]).sort();
 			steady[k] = a[Math.floor(a.length * 0.2)];
 		}
-		const step = rate / HUM_SIZE;
+		const step = rate / this.fineSize;
 		/** Height of a steady tone near hz above its surroundings, with its exact frequency. */
 		const tone = (hz, reach) => {
 			let best = -1;
@@ -230,7 +310,7 @@ export class SoundCheck {
 			}
 			const score = tones.reduce((s, t) => s + t.height, 0);
 			if (tones.length && (!found || score > found.score)) {
-				found = { hz: f0, mains, score, level: Math.max(...tones.map(t => t.level)), tones: tones.map(t => t.hz) };
+				found = { hz: f0, mains, score, clear: tones.filter(t => t.height > 7).length, level: Math.max(...tones.map(t => t.level)), tones: tones.map(t => t.hz) };
 			}
 		}
 		return found;
@@ -260,21 +340,45 @@ export class SoundCheck {
 			}
 			return levels;
 		});
+		// Level that each frequency reaches in the loud moments
+		const busy = this.counts.map((counts, c) => Float32Array.from({ length: bins }, (_, k) => {
+			let n = 0;
+			let l = LEVELS - 1;
+			while (l > 0 && (n += counts[k * LEVELS + l]) < this.seen[c] * 0.1) l--;
+			return l ? 10 ** (((l + 0.5) * 1.5 - 124) / 10) : 0;
+		}));
 		const average = new Float64Array(CELLS);
 		for (const column of this.columns) for (let i = 0; i < CELLS; i++) average[i] += column[i] / this.columns.length;
 
 		const sorted = Float64Array.from(this.loudness).sort();
 		const loud = sorted[Math.floor(sorted.length * 0.9)] ?? -120;
 		// Energy in the window turned back into an ordinary level
-		const perChannel = noise.map(x => x.reduce((s, v) => s + v, 0) * 2 / (size * size / 2));
+		const tones = this.findTones(hum);
+		// Without the narrow tones, so that a whine isn't taken for noise. Cleaning uses the full levels.
+		const rest = noise.map((levels) => {
+			const copy = levels.slice();
+			for (const { hz } of tones) {
+				const at = hz * size / rate;
+				const [from, to] = [Math.max(1, Math.floor(at - 2)), Math.min(bins - 2, Math.ceil(at + 2))];
+				const near = Math.min(copy[Math.max(0, from - 1)], copy[to + 1]);
+				for (let k = from; k <= to; k++) copy[k] = Math.min(copy[k], near);
+			}
+			return copy;
+		});
+		const perChannel = rest.map(x => x.reduce((s, v) => s + v, 0) * 2 / (size * size / 2));
 		let noiseLevel = dB(Math.max(...perChannel));
 		// Steady noise can't be louder than the quietest moments. If it seems so, it is part of the sound itself.
 		const quietest = (sorted[Math.floor(sorted.length * 0.03)] ?? -150) + 3;
 		if (noiseLevel > quietest) {
 			const less = 10 ** ((quietest - noiseLevel) / 10);
-			for (const levels of noise) for (let k = 0; k < bins; k++) levels[k] *= less;
+			for (const levels of [...noise, ...rest]) for (let k = 0; k < bins; k++) levels[k] *= less;
 			noiseLevel = quietest;
 		}
+		/** Level of the loudest channel in each octave. */
+		const byOctave = levels => OCTAVES.map(([from, to]) => {
+			const [a, b] = [Math.max(1, Math.round(from * size / rate)), Math.round(to * size / rate)];
+			return Math.max(...levels.map((x) => { let s = 0; for (let k = a; k < Math.max(b, a + 1) && k < bins; k++) s += x[k]; return dB(s * 2 / (size * size / 2)); }));
+		});
 		const fades = Float64Array.from(this.fades).sort();
 		let fadeTime = fades.length >= 6 ? Math.min(1.5, Math.max(0.2, fades[Math.floor(fades.length * 0.35)])) : null;
 		// In rooms with a long echo the next word comes before the fade is over, which makes it look shorter
@@ -282,7 +386,16 @@ export class SoundCheck {
 		let top = CELLS - 1;
 		const most = Math.max(...average);
 		while (top > 0 && dB(average[top]) < Math.max(-95, dB(most) - 75)) top--;
+		const tenths = Array.from({ length: 10 }, (_, i) => {
+			const part = this.quiet.slice(Math.floor(i * this.quiet.length / 10), Math.floor((i + 1) * this.quiet.length / 10));
+			return part.length ? part.reduce((x, y) => (y.level < x.level ? y : x)) : null;
+		}).filter(Boolean);
+		const [ll, rr, lr] = this.sides;
 		return {
+			octaves: { quiet: byOctave(rest), loud: byOctave(busy) },
+			noisePerChannel: perChannel.map(dB), tones, tenths, clips: this.clips,
+			typical: sorted[sorted.length >> 1] ?? -150, quietest: sorted[Math.floor(sorted.length * 0.03)] ?? -150,
+			sides: channels > 1 && ll + rr > 0 ? { difference: dB(ll) - dB(rr), likeness: lr / Math.sqrt(ll * rr + 1e-20) } : null,
 			sampleRate: rate, channels, noise, hum, fadeTime, fades: fades.length,
 			loud, noiseLevel, peak: dB(this.peak ** 2), highest: cellHz(top),
 			average: Float32Array.from(average, dB), columns: this.columns.map(c => Float32Array.from(c, dB)),
@@ -306,7 +419,7 @@ export const analyzeSound = async (read, duration, { onProgress, isCancelled } =
 		const stretch = await read(Math.max(0, from), Math.min(duration, to));
 		if (stretch) {
 			check ??= new SoundCheck(stretch.sampleRate, stretch.channels);
-			if (stretch.channels === check.channels && stretch.sampleRate === check.rate) check.add(stretch.data);
+			if (stretch.channels === check.channels && stretch.sampleRate === check.rate) check.add(stretch.data, Math.max(0, from));
 		}
 		onProgress?.((i + 1) / COLUMNS);
 	}

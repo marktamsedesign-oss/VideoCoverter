@@ -1,11 +1,11 @@
 // The two pictures of the sound: levels by frequency, and the whole video over time.
 import { cellHz, hzCell } from './analysis.js';
+import { hzText } from './diagnose.js';
 
 const LOWEST = -100; // dB at the bottom of the graph
 const CELLS = 200;
 const TICKS = [[50, '50'], [100, '100'], [200, '200'], [500, '500'], [1000, '1k'], [2000, '2k'], [5000, '5k'], [10000, '10k']];
 
-export const hzText = hz => (hz >= 1000 ? `${(hz / 1000).toFixed(hz < 10000 ? 1 : 0)} kHz` : `${Math.round(hz)} Hz`);
 
 const colors = () => {
 	const style = getComputedStyle(document.documentElement);
@@ -45,7 +45,7 @@ export const liveCells = (analyser, buffer) => {
 	return cells;
 };
 
-export const drawSpectrum = (canvas, { average, live, hum, pointer }) => {
+export const drawSpectrum = (canvas, { average, live, marks, cuts, pointer }) => {
 	const { g, width, height } = prepare(canvas);
 	const color = colors();
 	const w = width - LEFT - 4;
@@ -93,12 +93,17 @@ export const drawSpectrum = (canvas, { average, live, hum, pointer }) => {
 		g.lineWidth = 2;
 		g.stroke();
 	}
-	if (hum) {
-		g.fillStyle = color.live;
-		g.textAlign = 'left';
-		const at = x(hzCell(hum));
+	g.fillStyle = color.live;
+	for (const { from, to } of cuts) {
+		g.globalAlpha = 0.18;
+		g.fillRect(x(hzCell(from)), 6, Math.max(3, x(hzCell(to)) - x(hzCell(from))), h);
+		g.globalAlpha = 1;
+	}
+	g.textAlign = 'left';
+	for (const { hz, text } of marks) {
+		const at = x(hzCell(hz));
 		g.beginPath(); g.moveTo(at, 16); g.lineTo(at - 5, 7); g.lineTo(at + 5, 7); g.fill();
-		g.fillText('hum', at + 8, 15);
+		if (at + 50 < width) g.fillText(text, at + 8, 15);
 	}
 	if (pointer !== null && pointer !== undefined) {
 		g.strokeStyle = color.ink;
