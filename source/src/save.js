@@ -5,7 +5,7 @@ const PREFIX = 'mkv-to-mp4-';
 const isPhone = () => navigator.userAgentData?.mobile
 	?? (/Android|iPhone|iPad/i.test(navigator.userAgent) || (navigator.maxTouchPoints > 1 && /Mac/.test(navigator.platform)));
 
-/** Desktop Chrome/Edge: straight into a file the person picks. */
+/** Big files in desktop Chrome/Edge: straight into a file the person picks. */
 const toPickedFile = async (fileName) => {
 	const handle = await showSaveFilePicker({
 		suggestedName: fileName,
@@ -31,7 +31,7 @@ const toPickedFile = async (fileName) => {
 	};
 };
 
-/** Phones, Safari, Firefox: into the browser's storage first, then saved with a tap. */
+/** Everything else: into the browser's storage first, then saved with a tap. */
 const toBrowserStorage = async (fileName) => {
 	const name = `${PREFIX}${Date.now()}.mp4`;
 	const worker = new Worker(new URL('store-worker.js', import.meta.url));
@@ -98,10 +98,12 @@ const toMemory = (fileName) => {
 };
 
 const MEMORY_LIMIT = 1e9;
+/** From this size on, a computer writes straight to the chosen file, so the movie isn't stored twice. */
+const PICK_FROM = 1e9;
 
 /** Call straight from the click: the file picker needs it. */
 export const openDestination = async (fileName, sourceSize) => {
-	if ('showSaveFilePicker' in window && !isPhone()) return toPickedFile(fileName);
+	if (sourceSize >= PICK_FROM && 'showSaveFilePicker' in window && !isPhone()) return toPickedFile(fileName);
 	let estimate = null;
 	try {
 		estimate = await navigator.storage.estimate();

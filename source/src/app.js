@@ -280,12 +280,16 @@ const execute = async (s, destination) => {
 const start = async () => {
 	if (running || !info) return;
 	stopListening();
+	say('cannot', '');
 	const s = settings();
 	let destination;
 	try {
 		destination = await openDestination(outputName(file.name), file.size);
 	} catch (e) {
-		if (e.name === 'AbortError') return; // Closed the save window
+		if (e.name === 'AbortError') { // Closed the save window
+			say('cannot', 'To start, press Convert again and choose where to save the MP4.');
+			return;
+		}
 		console.error(e);
 		fail(e);
 		return;

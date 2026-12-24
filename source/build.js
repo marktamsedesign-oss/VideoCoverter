@@ -1,4 +1,5 @@
 // Builds the static site into the folder above, which GitHub Pages serves.
+import { createHash } from 'node:crypto';
 import { build } from 'esbuild';
 import { cpSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 
@@ -10,7 +11,12 @@ await build({
 	target: ['chrome107', 'safari16.4', 'firefox121'], chunkNames: 'lib-[hash]', logLevel: 'warning',
 	supported: { using: false },
 });
-for (const f of ['index.html', 'style.css', 'icon.svg']) cpSync(`src/${f}`, `../${f}`);
+for (const f of ['style.css', 'icon.svg']) cpSync(`src/${f}`, `../${f}`);
+// Browsers keep files for a while, so the page asks for this exact build
+const stamp = f => createHash('sha256').update(readFileSync(`../${f}`)).digest('hex').slice(0, 10);
+writeFileSync('../index.html', readFileSync('src/index.html', 'utf8')
+	.replace('src="app.js"', `src="app.js?v=${stamp('app.js')}"`)
+	.replace('href="style.css"', `href="style.css?v=${stamp('style.css')}"`));
 writeFileSync('../.nojekyll', '');
 
 cpSync('node_modules/mediabunny/LICENSE', '../licenses/MPL-2.0.txt');
