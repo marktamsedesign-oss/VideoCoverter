@@ -44,6 +44,9 @@ legend + * { clear: both; }
 .select { display: grid; gap: 4px; font-weight: 600; margin-bottom: 4px; }
 select { font: inherit; padding: 10px; border-radius: 10px; border: 1px solid var(--line); background: var(--card); color: var(--ink); width: 100%; }
 
+#effect { margin-top: 10px; }
+.slider.wide { grid-template-columns: 1fr 3.4em; row-gap: 0; }
+.slider.wide input { grid-column: 1 / -1; grid-row: 2; }
 #balance { border-top: 1px solid var(--line); margin-top: 18px; padding-top: 14px; }
 .balance-head { display: flex; justify-content: space-between; align-items: center; }
 .slider { display: grid; grid-template-columns: 3.2em 1fr 3.4em; align-items: center; gap: 10px; min-height: 48px; }

@@ -103,6 +103,21 @@ const cases = {
 		const k = await convert('h265_ac3_51', { sound: 'keep' }, '_keep');
 		check('original surround kept', k.a[0].codec_name === 'ac3' && k.a[0].channels === 6);
 	},
+	async wide() {
+		for (const n of ['h264_aac_mono', 'h264_aac_stereo', 'h265_ac3_51', 'h264_dts_51', 'h264_flac_71']) {
+			const plain = await convert(n, {}, '_plain');
+			const r = await convert(n, { sound: 'wide', strength: 0.7 }, '_wide');
+			sameVideo(r);
+			const measure = (f, mix) => Number(/RMS level dB: (\S+)/.exec(execFileSync('sh', ['-c', `ffmpeg -hide_banner -i "${f}" -af "atrim=2:5,pan=mono|c0=${mix},astats=measure_perchannel=none" -f null - 2>&1`]).toString())[1].replace('-inf', '-200'));
+			const [M, S] = ['0.5*c0+0.5*c1', '0.5*c0-0.5*c1'];
+			const peak = Number(/max_volume: (\S+)/.exec(execFileSync('sh', ['-c', `ffmpeg -hide_banner -i "${r.out}" -af volumedetect -f null - 2>&1`]).toString())[1]);
+			check('AAC stereo', r.a[0].codec_name === 'aac' && r.a[0].channels === 2);
+			// The stereo sample has nothing in common between left and right, so there is little left to widen
+			check('wider', measure(r.out, S) > measure(plain.out, S) + (n === 'h264_aac_stereo' ? 1 : 1.5), `side ${measure(plain.out, S)} -> ${measure(r.out, S)} dB`);
+			check('mono sum as before', near(measure(r.out, M), measure(plain.out, M), 0.2), `${measure(plain.out, M)} -> ${measure(r.out, M)} dB`);
+			check('no clipping', peak < 0, `peak ${peak} dB`);
+		}
+	},
 	async tvsafe() {
 		for (const n of ['h265_ac3_51', 'h265_10bit_opus', 'vp9_vorbis', 'h264_1440p']) {
 			const r = await convert(n, { picture: 'tv' }, '_tv');

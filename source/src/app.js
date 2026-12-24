@@ -1,8 +1,7 @@
 import { AudioSampleSink, BlobSource } from 'mediabunny';
 import {
-	ConversionCanceledError, analyze, audioName, channelName, createConversion, plan, verify, videoName,
+	ConversionCanceledError, analyze, audioName, channelName, createConversion, createStereoMixer, plan, verify, videoName,
 } from './convert.js';
-import { mixToStereo } from './audio.js';
 import { listMkvTracks } from './mkv-tracks.js';
 import { cleanUp, openDestination } from './save.js';
 
@@ -46,6 +45,7 @@ const notices = (id, list) => $(id).replaceChildren(...list.map(text => Object.a
 const settings = () => ({
 	picture: info?.video?.tvSafe ? 'keep' : document.querySelector('[name=picture]:checked').value,
 	sound: document.querySelector('[name=sound]:checked').value,
+	strength: $('strength').value / 100,
 	left: $('left').value / 100,
 	right: $('right').value / 100,
 	audioIndex: $('track').value === 'all' || !$('track').value ? 'all' : Number($('track').value),
@@ -57,6 +57,9 @@ const refresh = async () => {
 	const s = settings();
 	$('left-out').textContent = `${$('left').value}%`;
 	$('right-out').textContent = `${$('right').value}%`;
+	$('strength-out').textContent = `${$('strength').value}%`;
+	show('effect', s.sound === 'wide');
+	show('compare', s.sound === 'wide');
 	show('loud', s.left > 1 || s.right > 1);
 	show('balance', s.sound !== 'keep');
 	const run = ++planRun;
@@ -122,57 +125,83 @@ const stopListening = () => {
 	player = null;
 	$('listen').textContent = 'Listen to a sample';
 };
-const listen = async () => {
+const listen = () => {
 	if (player) { stopListening(); return; }
 	say('listen-error', '');
 	const context = new AudioContext(); // Made inside the tap, or phones stay silent
-	const mine = { stop: () => { mine.stopped = true; void context.close(); } };
+	const splitter = context.createChannelSplitter(2);
+	const merger = context.createChannelMerger(2);
+	const gains = [context.createGain(), context.createGain()];
+	gains.forEach((g, i) => { splitter.connect(g, i); g.connect(merger, 0, i); });
+	merger.connect(context.destination);
+	const from = info.duration * 0.2;
+	const length = 30;
+	let run = 0;
+	let nodes = [];
+	let startAt = null; // Clock time of position 0 of the video
+
+	const mine = {
+		stop: () => { run++; void context.close(); },
+		update: () => {
+			const s = settings();
+			gains[0].gain.value = s.left;
+			gains[1].gain.value = s.right;
+		},
+		/** Starts, or carries on from the same place with the new settings. */
+		play: async () => {
+			const me = ++run;
+			const s = settings();
+			const mix = createStereoMixer({ ...s, left: 1, right: 1 });
+			const resume = startAt === null ? from : Math.max(from, context.currentTime + 0.25 - startAt);
+			const old = nodes;
+			nodes = [];
+			let switched = false;
+			let end = 0;
+			try {
+				const sink = new AudioSampleSink(listenTrack().track);
+				// Half a second early, so the effect is already running where the sound carries on
+				for await (const sample of sink.samples(Math.max(0, resume - 0.5), from + length)) {
+					if (me !== run) { sample.close(); return; }
+					const mixed = mix(sample);
+					const { numberOfFrames, sampleRate, timestamp, duration } = sample;
+					sample.close();
+					if (timestamp < resume) continue;
+					const buffer = context.createBuffer(2, numberOfFrames, sampleRate);
+					for (const c of [0, 1]) {
+						const channel = buffer.getChannelData(c);
+						for (let i = 0; i < channel.length; i++) channel[i] = mixed[i * 2 + c];
+					}
+					startAt ??= context.currentTime + 0.15 - timestamp;
+					const at = startAt + timestamp;
+					if (!switched) {
+						switched = true;
+						for (const n of old) n.stop(Math.max(context.currentTime, at));
+					}
+					end = at + duration;
+					if (at < context.currentTime) continue; // Decoded too late to play in time
+					const node = context.createBufferSource();
+					node.buffer = buffer;
+					node.connect(splitter);
+					node.start(at);
+					nodes.push(node);
+				}
+				if (!switched) {
+					if (startAt === null) throw new Error('No sound at that point');
+					for (const n of old) n.stop();
+				}
+				setTimeout(() => { if (player === mine && me === run) stopListening(); }, Math.max(0, end - context.currentTime) * 1000 + 200);
+			} catch (e) {
+				if (me !== run) return;
+				console.error(e);
+				stopListening();
+				say('listen-error', "The sample couldn't be played. You can still convert.");
+			}
+		},
+	};
 	player = mine;
 	$('listen').textContent = 'Stop';
-	try {
-		const splitter = context.createChannelSplitter(2);
-		const merger = context.createChannelMerger(2);
-		mine.gains = [context.createGain(), context.createGain()];
-		mine.gains.forEach((g, i) => { splitter.connect(g, i); g.connect(merger, 0, i); });
-		merger.connect(context.destination);
-		mine.update = () => {
-			const s = settings();
-			mine.gains[0].gain.value = s.left;
-			mine.gains[1].gain.value = s.right;
-		};
-		mine.update();
-		const same = settings().sound === 'same';
-		const from = info.duration * 0.2;
-		const length = 20;
-		const sink = new AudioSampleSink(listenTrack().track);
-		let startAt = null;
-		let end = 0;
-		for await (const sample of sink.samples(from, from + length)) {
-			if (mine.stopped) { sample.close(); return; }
-			const data = new Float32Array(sample.allocationSize({ planeIndex: 0, format: 'f32' }) / 4);
-			sample.copyTo(data, { planeIndex: 0, format: 'f32' });
-			const mixed = mixToStereo(data, sample.numberOfChannels, same, { left: 1, right: 1 });
-			const buffer = context.createBuffer(2, sample.numberOfFrames, sample.sampleRate);
-			for (const c of [0, 1]) {
-				const channel = buffer.getChannelData(c);
-				for (let i = 0; i < channel.length; i++) channel[i] = mixed[i * 2 + c];
-			}
-			startAt ??= context.currentTime + 0.15 - sample.timestamp;
-			const node = context.createBufferSource();
-			node.buffer = buffer;
-			node.connect(splitter);
-			node.start(Math.max(0, startAt + sample.timestamp));
-			end = startAt + sample.timestamp + sample.duration;
-			sample.close();
-		}
-		if (startAt === null) throw new Error('No sound at that point');
-		setTimeout(() => { if (player === mine) stopListening(); }, Math.max(0, end - context.currentTime) * 1000 + 200);
-	} catch (e) {
-		if (mine.stopped) return;
-		console.error(e);
-		stopListening();
-		say('listen-error', "The sample couldn't be played. You can still convert.");
-	}
+	mine.update();
+	void mine.play();
 };
 
 // ---------- Choosing a file ----------
@@ -356,7 +385,7 @@ const finished = (mp4, destination, p, check, s) => {
 	$('done-facts').textContent = [
 		mp4.name, sizeText(mp4.size),
 		p.picture.action === 'copy' ? 'picture copied, no quality loss' : 'picture converted to H.264',
-		sound ? `${channelName(sound.channels)} sound` : 'no sound',
+		sound ? `${channelName(sound.channels)} sound${s.sound === 'wide' ? ` with surround effect at ${Math.round(s.strength * 100)}%` : ''}` : 'no sound',
 		s.sound !== 'keep' && sound && (s.left !== 1 || s.right !== 1)
 			? `left ${Math.round(s.left * 100)}%, right ${Math.round(s.right * 100)}%` : '',
 	].filter(Boolean).join(' · ');
@@ -389,7 +418,11 @@ $('change').addEventListener('click', reset);
 $('again').addEventListener('click', reset);
 $('back').addEventListener('click', () => { show('failed', false); show(info ? 'setup' : 'pick'); });
 $('setup').addEventListener('input', () => { player?.update?.(); void refresh(); });
-$('setup').addEventListener('change', (e) => { if (e.target.name === 'sound' || e.target.id === 'track') stopListening(); });
+$('setup').addEventListener('change', (e) => {
+	if (!player || !(e.target.name === 'sound' || e.target.id === 'strength' || e.target.id === 'track')) return;
+	if (settings().sound === 'keep') stopListening();
+	else void player.play();
+});
 $('setup').addEventListener('submit', (e) => { e.preventDefault(); void start(); });
 $('reset').addEventListener('click', () => { $('left').value = 100; $('right').value = 100; player?.update?.(); void refresh(); });
 $('listen').addEventListener('click', listen);

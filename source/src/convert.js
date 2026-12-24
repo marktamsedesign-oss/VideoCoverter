@@ -4,6 +4,7 @@ import {
 	canEncodeAudio, canEncodeVideo,
 } from 'mediabunny';
 import { mixToStereo } from './audio.js';
+import { SurroundEffect } from './surround.js';
 
 export const VIDEO_NAMES = {
 	avc: 'H.264', hevc: 'H.265', vp8: 'VP8', vp9: 'VP9', av1: 'AV1', prores: 'ProRes', mpeg4: 'MPEG-4', mpeg2: 'MPEG-2',
@@ -112,7 +113,8 @@ const tvSafeBitrate = ({ width, height }, sourceBitrate) => {
 
 /**
  * What will happen to the picture and to each chosen sound track.
- * settings: { picture: 'keep'|'tv', sound: 'stereo'|'same'|'keep', left, right, audioIndex: number|'all' }
+ * settings: { picture: 'keep'|'tv', sound: 'stereo'|'wide'|'same'|'keep', strength: 0-1 (for 'wide'), left, right,
+ *   audioIndex: number|'all' }
  */
 export const plan = async (info, settings) => {
 	const { video } = info;
@@ -143,13 +145,28 @@ export const plan = async (info, settings) => {
 	return { picture, sound };
 };
 
-/** Stereo mix + volumes as a processing step. Reads the real channel count from each block of sound. */
-const stereoProcess = settings => (sample) => {
-	const channels = sample.numberOfChannels;
-	const data = new Float32Array(sample.allocationSize({ planeIndex: 0, format: 'f32' }) / 4);
-	sample.copyTo(data, { planeIndex: 0, format: 'f32' });
-	return new AudioSample({
-		data: mixToStereo(data, channels, settings.sound === 'same', settings),
+/**
+ * Turns blocks of sound into interleaved stereo. One per track, because the surround effect remembers what
+ * came before. Reads the real channel count from each block.
+ */
+export const createStereoMixer = (settings) => {
+	let effect = null;
+	return (sample) => {
+		const { numberOfChannels: channels, sampleRate } = sample;
+		const data = new Float32Array(sample.allocationSize({ planeIndex: 0, format: 'f32' }) / 4);
+		sample.copyTo(data, { planeIndex: 0, format: 'f32' });
+		if (settings.sound !== 'wide') return mixToStereo(data, channels, settings.sound === 'same', settings);
+		if (effect?.channels !== channels || effect.sampleRate !== sampleRate) {
+			effect = new SurroundEffect({ channels, sampleRate, strength: settings.strength });
+		}
+		return effect.process(data, settings);
+	};
+};
+
+const stereoProcess = (settings) => {
+	const mix = createStereoMixer(settings);
+	return sample => new AudioSample({
+		data: mix(sample),
 		format: 'f32',
 		numberOfChannels: 2,
 		sampleRate: sample.sampleRate,

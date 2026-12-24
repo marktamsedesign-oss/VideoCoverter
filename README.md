@@ -5,6 +5,7 @@ A web page that turns MKV videos into MP4 files that TVs can open. It runs in th
 - Copies the picture without quality loss when it can, which is fast.
 - **TV safe** converts the picture to H.264, 8-bit, up to 1080p, for TVs that can't play H.265, VP9 or AV1.
 - Turns mono into stereo, mixes 5.1 and 7.1 down to stereo, and has separate left and right volumes with a sample to listen to.
+- **Surround effect** makes two speakers sound wider. The shared middle, where speech is, stays as it was. It is an effect, not true surround.
 - Reads AAC, MP3, Dolby Digital (AC-3, E-AC-3), DTS, FLAC and Opus sound.
 
 It does not copy subtitles, and can't convert Dolby TrueHD sound, Xvid/DivX pictures or copy-protected files.
@@ -20,6 +21,7 @@ The files at the top are the finished site, served by GitHub Pages from the `mai
     npm run build                         # rebuilds the site files in the folder above
     mkdir samples out
     sh test/make-samples.sh samples       # needs ffmpeg
+    node test/surround.js
     node test/run.js samples out
     node test/page.js samples out
     node test/wasm-only.js samples out

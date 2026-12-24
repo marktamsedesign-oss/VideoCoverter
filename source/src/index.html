@@ -57,10 +57,16 @@
 			<label class="select" id="track-row" hidden>Sound track <select id="track"></select></label>
 			<label class="option"><input type="radio" name="sound" value="stereo" checked>
 				<span><b>Stereo</b><small>Mono plays in both speakers. Surround is mixed down to two.</small></span></label>
+			<label class="option"><input type="radio" name="sound" value="wide">
+				<span><b>Surround effect</b><small>Makes the sound feel wider around you. It's an effect from two speakers, not true surround.</small></span></label>
 			<label class="option"><input type="radio" name="sound" value="same">
 				<span><b>Same sound in both speakers</b><small>For videos where only one speaker has sound.</small></span></label>
 			<label class="option"><input type="radio" name="sound" value="keep">
 				<span><b>Keep original</b><small>No changes. Some TVs can't play Dolby or DTS sound.</small></span></label>
+
+			<div id="effect" hidden>
+				<label class="slider wide"><span>Effect strength</span><input type="range" id="strength" min="10" max="100" step="5" value="70"><output for="strength" id="strength-out">70%</output></label>
+			</div>
 
 			<div id="balance">
 				<div class="balance-head"><b>Speaker balance</b><button type="button" class="link" id="reset">Reset</button></div>
@@ -68,6 +74,7 @@
 				<label class="slider"><span>Right</span><input type="range" id="right" min="0" max="200" step="5" value="100"><output for="right" id="right-out">100%</output></label>
 				<p class="quiet" id="loud" hidden>Above 100%, loud scenes can sound rough. Listen first.</p>
 				<button type="button" class="secondary" id="listen">Listen to a sample</button>
+				<p class="quiet" id="compare" hidden>While it plays, switch between Stereo and Surround effect to compare.</p>
 				<p class="error" id="listen-error" hidden></p>
 			</div>
 		</fieldset>
